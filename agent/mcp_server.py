@@ -209,7 +209,8 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/call":
         params = msg.get("params") or {}
         name = params.get("name", "")
-        arguments = params.get("arguments") or {}
+        raw_args = params.get("arguments")
+        arguments = {} if raw_args is None else raw_args
         if not isinstance(arguments, dict):
             return {
                 "jsonrpc": "2.0",
