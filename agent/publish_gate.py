@@ -75,7 +75,7 @@ def read_publish_audit(
     if not audit_log_path.is_file():
         return []
     records: list[dict[str, Any]] = []
-    for line in audit_log_path.read_text(encoding="utf-8").splitlines():
+    for line in audit_log_path.read_text(encoding="utf-8-sig").splitlines():
         raw = line.strip()
         if not raw:
             continue
@@ -126,7 +126,7 @@ def evaluate_publish_request(
             errors.append(f"episode_config_path not found: {cfg_path}")
         else:
             try:
-                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
                 if not isinstance(loaded, dict):
                     errors.append("episode_config_path must contain a JSON object")
                 else:
@@ -156,7 +156,6 @@ def evaluate_publish_request(
             "episode_id": episode_id,
             "channel": channel,
             "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-            "expected_approval_token": expected_token,
             "artifacts": {
                 "path": str(artifact_path),
                 "exists": artifact_exists,
@@ -198,7 +197,6 @@ def evaluate_publish_request(
             "episode_id": episode_id,
             "channel": channel,
             "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-            "expected_approval_token": expected_token,
             "artifacts": {
                 "path": str(artifact_path),
                 "exists": True,
@@ -221,14 +219,13 @@ def evaluate_publish_request(
             "episode_id": episode_id,
             "channel": channel,
             "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-            "expected_approval_token": expected_token,
             "artifacts": {
                 "path": str(artifact_path),
                 "exists": True,
                 "bytes": artifact_bytes,
             },
             "guard_report": guard_report,
-            "errors": ["approval_token does not match expected_approval_token"],
+            "errors": ["approval_token does not match expected token (re-run dry_run to obtain it)"],
             "error": {
                 "code": "APPROVAL_TOKEN_MISMATCH",
                 "message": "Provided approval_token does not match the artifact/episode approval token.",
@@ -269,7 +266,7 @@ def evaluate_publish_request(
                 "approved": approved,
                 "dry_run": dry_run,
                 "artifact_path": str(artifact_path),
-                "approval_token": result.get("approval_token") or result.get("expected_approval_token"),
+                "approval_token_present": bool(result.get("approval_token") or result.get("expected_approval_token")),
             },
         )
     return result

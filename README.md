@@ -27,7 +27,7 @@ Topic / Brief
 
 ## Repository Layout
 
-- `agent/mcp_server.py` — Zero-dependency stdio MCP (JSON-RPC 2.0) server exposing all 5 tools.
+- `agent/mcp_server.py` — Zero-dependency stdio MCP (JSON-RPC 2.0) server exposing all 6 tools.
 - `agent/orchestrator_skeleton.py` — Minimal Python CLI/orchestrator demonstrating dry-run planning and handoff payloads.
 - `agent/content_guard_adapter.py` — Pure, side-effect-free content & secret guard used by `guard_content` and `render_episode`.
 - `agent/render_runner.py` — Render runner supporting `placeholder` and `remotion` backends, idempotent caching, process-group timeouts, and atomic artifact promotion.
@@ -72,7 +72,7 @@ Example MCP client config:
 
 ## MCP Tools Reference & Examples
 
-The stdio server exposes 5 tools:
+The stdio server exposes 6 tools:
 
 1. `plan_episode` — Generate a structured episode plan and run self-validation.
 2. `validate_episode_schema` — Validate an episode payload against `contracts/episode.schema.json`.

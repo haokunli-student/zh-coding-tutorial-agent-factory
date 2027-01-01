@@ -55,6 +55,8 @@ def validate_factory_entrypoint(factory_root: Path, entry_point: str) -> list[st
     resolved_root = factory_root.resolve()
     candidate = (resolved_root / entry_point).resolve()
     errors: list[str] = []
-    if not candidate.is_file():
+    if candidate != resolved_root and resolved_root not in candidate.parents:
+        errors.append(f"entry_point escapes factory_root: {entry_point}")
+    elif not candidate.is_file():
         errors.append(f"entry_point not found under factory_root: {entry_point}")
     return errors

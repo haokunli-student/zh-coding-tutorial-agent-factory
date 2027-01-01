@@ -18,8 +18,11 @@ import json
 import os
 import shutil
 import signal
+import queue
+import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -102,6 +105,25 @@ def _resolve_within(base: Path, candidate: Path) -> Path:
     return resolved_cand
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return ctypes.windll.kernel32.GetLastError() != 87  # ERROR_INVALID_PARAMETER = no such pid
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 @contextlib.contextmanager
 def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
     lock_path = episode_dir / ".render.lock"
@@ -113,6 +135,16 @@ def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
             os.write(fd, str(os.getpid()).encode("ascii"))
             break
         except FileExistsError:
+            # Reclaim stale lock left by a crashed process (dead PID).
+            try:
+                pid = int(lock_path.read_text(encoding="ascii").strip())
+                alive = _pid_alive(pid)
+            except (OSError, ValueError):
+                alive = True
+            if not alive:
+                with contextlib.suppress(OSError):
+                    lock_path.unlink()
+                continue
             if time.monotonic() >= deadline:
                 raise RenderLockError(f"Timed out acquiring lock for {episode_dir}")
             time.sleep(0.05)
@@ -133,7 +165,7 @@ def prune_episode_runs(episode_dir: Path, *, keep_succeeded: int = 3, keep_faile
     latest_path = episode_dir / "latest.json"
     if latest_path.is_file():
         with contextlib.suppress(OSError, json.JSONDecodeError):
-            latest_run_id = json.loads(latest_path.read_text(encoding="utf-8")).get("run_id")
+            latest_run_id = json.loads(latest_path.read_text(encoding="utf-8-sig")).get("run_id")
 
     succeeded_dirs: list[Path] = []
     failed_dirs: list[Path] = []
@@ -200,13 +232,28 @@ def _find_cached_run(episode_dir: Path, idempotency_key: str) -> dict[str, Any] 
     if not latest_pointer.exists():
         return None
     try:
-        latest = json.loads(latest_pointer.read_text(encoding="utf-8"))
+        latest = json.loads(latest_pointer.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return None
 
     run_id = latest.get("run_id")
     if not run_id:
         return None
+    # Search latest first, then older succeeded runs (idempotency must hit
+    # even if a different render became latest in between).
+    candidates = [run_id] + sorted(
+        (d.name for d in episode_dir.iterdir()
+         if d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".failed") and d.name != run_id),
+        reverse=True,
+    )
+    for cand in candidates:
+        hit = _cached_run_if_matches(episode_dir, cand, idempotency_key)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _cached_run_if_matches(episode_dir: Path, run_id: str, idempotency_key: str) -> dict[str, Any] | None:
     run_dir = episode_dir / run_id
     manifest_path = run_dir / "render_manifest.json"
     video_path = run_dir / "video.mp4"
@@ -214,7 +261,7 @@ def _find_cached_run(episode_dir: Path, idempotency_key: str) -> dict[str, Any] 
         return None
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -330,12 +377,14 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
     started_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_id = f"{started_at}-{os.urandom(2).hex()}"
 
+    if not re.fullmatch(r"[a-z0-9_-]{1,64}", req.episode_id):
+        raise ValueError(f"Invalid episode_id: {req.episode_id!r}")
     base_cwd = (cwd or Path.cwd()).resolve()
     output_root = _resolve_within(base_cwd, req.output_root)
     episode_dir = output_root / req.episode_id
     episode_dir.mkdir(parents=True, exist_ok=True)
 
-    episode_payload = json.loads(req.episode_config_path.read_text(encoding="utf-8"))
+    episode_payload = json.loads(req.episode_config_path.read_text(encoding="utf-8-sig"))
     idem_key = compute_idempotency_key(episode_payload, req)
 
     try:
@@ -478,9 +527,23 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             with log_path.open("wb") as log_fp:
                 proc = subprocess.Popen(cmd, **popen_kwargs)
                 assert proc.stdout is not None
-                if hasattr(os, "set_blocking"):
-                    os.set_blocking(proc.stdout.fileno(), False)
-
+                # Reader thread: os.set_blocking is POSIX-only, so a direct
+                # read() blocks forever on Windows and timeout/stall checks
+                # would never run while the child is silent.
+                chunks: queue.Queue[bytes | None] = queue.Queue()
+                def _reader() -> None:
+                    assert proc.stdout is not None
+                    try:
+                        while True:
+                            data = proc.stdout.read(4096)
+                            if not data:
+                                break
+                            chunks.put(data)
+                    except (OSError, ValueError):
+                        pass
+                    finally:
+                        chunks.put(None)
+                threading.Thread(target=_reader, daemon=True).start()
                 try:
                     while True:
                         now = time.monotonic()
@@ -492,20 +555,17 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                             stalled = True
                             _terminate_process_group(proc, req.grace_kill_sec)
                             break
-
-                        chunk = proc.stdout.read(4096)
-                        if chunk:
-                            log_fp.write(chunk)
-                            log_fp.flush()
-                            last_output_at = now
-                        elif proc.poll() is not None:
-                            rest = proc.stdout.read()
-                            if rest:
-                                log_fp.write(rest)
-                                log_fp.flush()
+                        try:
+                            chunk = chunks.get(timeout=0.1)
+                        except queue.Empty:
+                            if proc.poll() is not None:
+                                break
+                            continue
+                        if chunk is None:
                             break
-                        else:
-                            time.sleep(0.1)
+                        log_fp.write(chunk)
+                        log_fp.flush()
+                        last_output_at = time.monotonic()
                 finally:
                     exit_code = proc.poll()
                     if exit_code is None:

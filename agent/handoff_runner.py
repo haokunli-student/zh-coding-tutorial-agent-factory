@@ -25,7 +25,7 @@ def main() -> None:
     parser.add_argument("--execute", action="store_true", help="Placeholder flag; keep false for safe review")
     args = parser.parse_args()
 
-    payload = json.loads(args.handoff_json.read_text(encoding="utf-8"))
+    payload = json.loads(args.handoff_json.read_text(encoding="utf-8-sig"))
     if payload.get("status") != "approved_handoff":
         raise SystemExit(f"Refusing handoff: expected status 'approved_handoff', got {payload.get('status')!r}")
 

@@ -369,7 +369,7 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         }
 
     try:
-        episode_payload = json.loads(config_path.read_text(encoding="utf-8"))
+        episode_payload = json.loads(config_path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         return {
             "isError": True,
@@ -594,7 +594,10 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "id": msg_id,
                 "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
             }
-        result = call_tool(name=name, arguments=arguments)
+        try:
+            result = call_tool(name=name, arguments=arguments)
+        except Exception as exc:  # never let one tool call kill the stdio server
+            result = {"isError": True, "content": [{"type": "text", "text": f"Internal error in {name}: {exc}"}]}
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
     return {

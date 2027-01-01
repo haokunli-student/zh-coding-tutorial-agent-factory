@@ -350,3 +350,21 @@ def test_publish_channel_dry_run_approval_and_readback() -> None:
         )
         assert readback.get("isError") is not True
         assert readback["structuredContent"]["count"] == 3
+
+
+def test_stale_lock_reclaimed_and_entrypoint_traversal_blocked(tmp_path) -> None:
+    ep_dir = tmp_path / "ep-x"; ep_dir.mkdir()
+    (ep_dir / ".render.lock").write_text("999999999", encoding="ascii")  # dead pid
+    with render_runner._episode_lock(ep_dir, timeout_sec=2.0):
+        pass
+    assert props_adapter.validate_factory_entrypoint(tmp_path, "../outside.ts")
+
+
+def test_publish_token_not_leaked_on_mismatch(tmp_path) -> None:
+    import publish_gate
+    art = tmp_path / "v.mp4"; art.write_bytes(b"x")
+    r = publish_gate.evaluate_publish_request(episode_id="ep-x", channel="bilibili",
+        artifact_path_raw=str(art), dry_run=False, approved=True, approval_token="wrong",
+        audit_log_path=tmp_path / "a.jsonl")
+    assert r["status"] == "approval_mismatch" and "expected_approval_token" not in r
+    assert "appr_" not in (tmp_path / "a.jsonl").read_text(encoding="utf-8")
