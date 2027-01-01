@@ -257,7 +257,7 @@ def test_render_episode_overwrite_and_timeout_failed_archive(monkeypatch) -> Non
         assert forced_sc["run_id"] != first_run_id
 
         # Simulate a hanging render command to verify timeout & *.failed archival
-        def _hanging_cmd(_req: render_runner.RenderRequest, _stage_dir: Path) -> list[str]:
+        def _hanging_cmd(_req: render_runner.RenderRequest, _stage_dir: Path, _props_path=None) -> list[str]:
             return [sys.executable, "-c", "import time; print('start', flush=True); time.sleep(5)"]
 
         monkeypatch.setattr(render_runner, "build_render_command", _hanging_cmd)
@@ -296,7 +296,7 @@ def test_render_episode_overwrite_and_timeout_failed_archive(monkeypatch) -> Non
         assert (failed_dir / "render.log").is_file()
 
         # Simulate a non-zero exit without video.mp4 -> *.failed archive
-        def _failing_cmd(_req: render_runner.RenderRequest, _stage_dir: Path) -> list[str]:
+        def _failing_cmd(_req: render_runner.RenderRequest, _stage_dir: Path, _props_path=None) -> list[str]:
             return [sys.executable, "-c", "import sys; print('boom', flush=True); sys.exit(2)"]
 
         monkeypatch.setattr(render_runner, "build_render_command", _failing_cmd)
@@ -313,3 +313,119 @@ def test_render_episode_overwrite_and_timeout_failed_archive(monkeypatch) -> Non
         fail_dir = output_root / "ep-fail-archive" / f"{fail_res['run_id']}.failed"
         assert fail_dir.is_dir()
         assert (fail_dir / "render_manifest.json").is_file()
+
+
+def test_render_episode_backend_entry_point_and_composition_validation_and_passthrough(monkeypatch) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        factory_root = tmp_path / "factory"
+        factory_root.mkdir()
+        output_root = tmp_path / "artifacts"
+
+        cfg_path = tmp_path / "ep.json"
+        cfg = {
+            "episode_id": "ep-remotion-args",
+            "title": "Remotion args passthrough",
+            "language": "zh-CN",
+            "aspect_ratio": "9:16",
+            "sections": [{"id": "hook", "narration": "Intro", "duration_sec": 12}],
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        # 1. Invalid backend
+        bad_backend = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-remotion-args",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "backend": "ffmpeg-raw",
+            },
+        )
+        assert bad_backend["isError"] is True
+        assert "Invalid backend" in bad_backend["content"][0]["text"]
+
+        # 2. Blank entry_point
+        bad_entry = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-remotion-args",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "entry_point": "   ",
+            },
+        )
+        assert bad_entry["isError"] is True
+        assert "Invalid entry_point" in bad_entry["content"][0]["text"]
+
+        # 3. Blank composition_id
+        bad_comp = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-remotion-args",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "composition_id": "",
+            },
+        )
+        assert bad_comp["isError"] is True
+        assert "Invalid composition_id" in bad_comp["content"][0]["text"]
+
+        # 4. Boolean remotion_concurrency rejected
+        bad_conc = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-remotion-args",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "remotion_concurrency": True,
+            },
+        )
+        assert bad_conc["isError"] is True
+        assert "Invalid remotion_concurrency" in bad_conc["content"][0]["text"]
+
+        # 5. Passthrough into RenderRequest & build_render_command
+        captured: dict[str, object] = {}
+
+        def _fake_build_cmd(req: render_runner.RenderRequest, stage_dir: Path, props_path=None) -> list[str]:
+            captured["backend"] = req.backend
+            captured["entry_point"] = req.entry_point
+            captured["composition_id"] = req.composition_id
+            captured["remotion_concurrency"] = req.remotion_concurrency
+            captured["props_path"] = props_path
+            return [
+                sys.executable,
+                "-c",
+                (
+                    "import pathlib, sys; "
+                    "out = pathlib.Path(sys.argv[1]); "
+                    "out.mkdir(parents=True, exist_ok=True); "
+                    "(out / 'video.mp4').write_bytes(b'REMOTION_MOCK_MP4')"
+                ),
+                str(stage_dir),
+            ]
+
+        monkeypatch.setattr(render_runner, "build_render_command", _fake_build_cmd)
+        res = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-remotion-args",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "output_root": str(output_root),
+                "aspect_ratio": "9:16",
+                "resolution": "720p",
+                "backend": "remotion",
+                "entry_point": "src/RemotionRoot.tsx",
+                "composition_id": "CustomTutorial",
+                "remotion_concurrency": 4,
+            },
+        )
+        assert res.get("isError") is not True
+        sc = res["structuredContent"]
+        assert sc["status"] == "succeeded"
+        assert captured["backend"] == "remotion"
+        assert captured["entry_point"] == "src/RemotionRoot.tsx"
+        assert captured["composition_id"] == "CustomTutorial"
+        assert captured["remotion_concurrency"] == 4
+        assert isinstance(captured["props_path"], Path) and captured["props_path"].is_file()
