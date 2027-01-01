@@ -1,0 +1,210 @@
+"""Unit tests for agent/mcp_server.py and contracts/episode.schema.json."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AGENT_DIR = REPO_ROOT / "agent"
+if str(AGENT_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENT_DIR))
+
+import mcp_server  # noqa: E402
+
+
+def test_schema_file_is_valid_json_and_has_expected_contract() -> None:
+    schema = mcp_server.load_episode_schema()
+    assert schema["title"] == "EpisodeConfig"
+    assert set(schema["required"]) == {"episode_id", "title", "language", "sections"}
+    assert schema["properties"]["aspect_ratio"]["enum"] == ["16:9", "9:16", "3:4"]
+    assert set(schema["properties"]["publish_targets"]["items"]["enum"]) == {
+        "bilibili",
+        "weixin-channels",
+        "xiaohongshu",
+    }
+
+
+def test_validate_episode_payload_valid_and_invalid() -> None:
+    valid_episode = {
+        "episode_id": "ep-numpy-rolling",
+        "title": "Vectorized NumPy rolling returns",
+        "language": "zh-CN",
+        "aspect_ratio": "16:9",
+        "publish_targets": ["bilibili", "xiaohongshu"],
+        "sections": [
+            {"id": "hook", "narration": "Intro", "duration_sec": 15},
+        ],
+    }
+    assert mcp_server.validate_episode_payload(valid_episode) == []
+
+    invalid_episode = {
+        "episode_id": "",
+        "title": "Bad",
+        "aspect_ratio": "4:3",
+        "publish_targets": ["unknown-platform"],
+        "sections": [
+            {"id": "hook", "narration": "", "duration_sec": 0},
+        ],
+    }
+    errors = mcp_server.validate_episode_payload(invalid_episode)
+    assert any("missing required field: language" in err for err in errors)
+    assert any("episode_id" in err for err in errors)
+    assert any("aspect_ratio" in err for err in errors)
+    assert any("publish_targets[0]" in err for err in errors)
+    assert any("sections[0].narration" in err for err in errors)
+    assert any("sections[0].duration_sec" in err for err in errors)
+
+
+def test_stdio_initialize_tools_list_and_call_plan_and_validate() -> None:
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "plan_episode",
+                "arguments": {"topic": "NumPy 向量化滚动收益", "aspect_ratio": "16:9"},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "validate_episode_schema",
+                "arguments": {
+                    "episode": {
+                        "episode_id": "ep-1",
+                        "title": "Test",
+                        "language": "zh-CN",
+                        "sections": [{"id": "s1", "narration": "Hello"}],
+                    }
+                },
+            },
+        },
+    ]
+    stdin = io.StringIO("\n".join(json.dumps(r) for r in requests) + "\n")
+    stdout = io.StringIO()
+
+    mcp_server.serve_stdio(input_stream=stdin, output_stream=stdout)
+
+    lines = [json.loads(line) for line in stdout.getvalue().strip().splitlines()]
+    assert len(lines) == 4  # notifications/initialized produces no response
+
+    init_resp = lines[0]
+    assert init_resp["id"] == 1
+    assert init_resp["result"]["serverInfo"]["name"] == "zh-coding-tutorial-agent-factory"
+
+    tools_resp = lines[1]
+    tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+    assert tool_names == {"plan_episode", "validate_episode_schema", "render_episode"}
+
+    plan_resp = lines[2]
+    plan_payload = plan_resp["result"]["structuredContent"]
+    assert plan_payload["valid"] is True
+    assert plan_payload["schema_errors"] == []
+    assert plan_payload["episode"]["title"] == "NumPy 向量化滚动收益"
+
+    validate_resp = lines[3]
+    assert validate_resp["result"]["structuredContent"] == {"valid": True, "errors": []}
+
+
+def test_stdio_error_handling() -> None:
+    stdin = io.StringIO(
+        "\n".join(
+            [
+                "{not-valid-json",
+                json.dumps({"jsonrpc": "2.0", "id": 10, "method": "unknown/method"}),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {"name": "plan_episode", "arguments": {"topic": ""}},
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    stdout = io.StringIO()
+
+    mcp_server.serve_stdio(input_stream=stdin, output_stream=stdout)
+
+    lines = [json.loads(line) for line in stdout.getvalue().strip().splitlines()]
+    assert lines[0]["error"]["code"] == -32700
+    assert lines[1]["error"]["code"] == -32601
+    assert lines[2]["result"]["isError"] is True
+
+
+def test_render_episode_validation_and_cache_branches() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        factory_root = tmp_path / "factory"
+        factory_root.mkdir()
+        output_root = tmp_path / "artifacts"
+
+        # 1. Invalid episode_id format
+        bad_id = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "BAD ID!",
+                "episode_config_path": str(tmp_path / "ep.json"),
+                "factory_root": str(factory_root),
+            },
+        )
+        assert bad_id["isError"] is True
+
+        # 2. Invalid episode schema gate
+        invalid_cfg_path = tmp_path / "invalid_ep.json"
+        invalid_cfg_path.write_text(json.dumps({"title": "Missing required fields"}), encoding="utf-8")
+        bad_schema = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-invalid",
+                "episode_config_path": str(invalid_cfg_path),
+                "factory_root": str(factory_root),
+                "output_root": str(output_root),
+            },
+        )
+        assert bad_schema["isError"] is True
+        assert bad_schema["structuredContent"]["status"] == "validation_failed"
+        assert bad_schema["structuredContent"]["error"]["code"] == "SCHEMA_VALIDATION_FAILED"
+
+        # 3. Valid episode -> first run succeeds, second identical run hits cache
+        valid_cfg_path = tmp_path / "valid_ep.json"
+        valid_cfg = {
+            "episode_id": "ep-numpy-rolling",
+            "title": "Vectorized NumPy rolling returns",
+            "language": "zh-CN",
+            "aspect_ratio": "16:9",
+            "sections": [{"id": "hook", "narration": "Intro", "duration_sec": 10}],
+        }
+        valid_cfg_path.write_text(json.dumps(valid_cfg), encoding="utf-8")
+
+        base_args = {
+            "episode_id": "ep-numpy-rolling",
+            "episode_config_path": str(valid_cfg_path),
+            "factory_root": str(factory_root),
+            "output_root": str(output_root),
+            "overwrite": False,
+        }
+        first = mcp_server.call_tool("render_episode", base_args)
+        assert first.get("isError") is not True
+        first_sc = first["structuredContent"]
+        assert first_sc["status"] == "succeeded"
+        assert Path(first_sc["artifacts"]["video_path"]).is_file()
+
+        second = mcp_server.call_tool("render_episode", base_args)
+        assert second.get("isError") is not True
+        second_sc = second["structuredContent"]
+        assert second_sc["status"] == "cached"
+        assert second_sc["idempotency_key"] == first_sc["idempotency_key"]
+        assert second_sc["run_id"] == first_sc["run_id"]
