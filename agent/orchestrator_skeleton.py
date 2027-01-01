@@ -73,7 +73,7 @@ def main() -> None:
 
     mode = "dry-run" if args.dry_run else "handoff"
     if args.topics_file:
-        topics = [line.strip() for line in args.topics_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        topics = [line.strip() for line in args.topics_file.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
         payload: dict[str, Any] = {
             "mode": mode,
             "requires_human_approval_for_publish": True,
