@@ -14,6 +14,7 @@ if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
 
 import mcp_server  # noqa: E402
+import render_runner  # noqa: E402
 
 
 def test_schema_file_is_valid_json_and_has_expected_contract() -> None:
@@ -208,3 +209,107 @@ def test_render_episode_validation_and_cache_branches() -> None:
         assert second_sc["status"] == "cached"
         assert second_sc["idempotency_key"] == first_sc["idempotency_key"]
         assert second_sc["run_id"] == first_sc["run_id"]
+
+
+def test_render_episode_overwrite_and_timeout_failed_archive(monkeypatch) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        factory_root = tmp_path / "factory"
+        factory_root.mkdir()
+        output_root = tmp_path / "artifacts"
+
+        cfg_path = tmp_path / "ep.json"
+        cfg = {
+            "episode_id": "ep-overwrite-check",
+            "title": "Overwrite & timeout archive test",
+            "language": "zh-CN",
+            "aspect_ratio": "16:9",
+            "sections": [{"id": "hook", "narration": "Intro", "duration_sec": 10}],
+        }
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        first = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-overwrite-check",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "output_root": str(output_root),
+                "overwrite": False,
+            },
+        )
+        assert first["structuredContent"]["status"] == "succeeded"
+        first_run_id = first["structuredContent"]["run_id"]
+
+        # overwrite=True forces a new run instead of returning cached
+        forced = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-overwrite-check",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "output_root": str(output_root),
+                "overwrite": True,
+            },
+        )
+        forced_sc = forced["structuredContent"]
+        assert forced_sc["status"] == "succeeded"
+        assert forced_sc["run_id"] != first_run_id
+
+        # Simulate a hanging render command to verify timeout & *.failed archival
+        def _hanging_cmd(_req: render_runner.RenderRequest, _stage_dir: Path) -> list[str]:
+            return [sys.executable, "-c", "import time; print('start', flush=True); time.sleep(5)"]
+
+        monkeypatch.setattr(render_runner, "build_render_command", _hanging_cmd)
+        timed_out = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-overwrite-check",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "output_root": str(output_root),
+                "overwrite": True,
+                "timeout_sec": 30,
+                "stall_timeout_sec": 10,
+            },
+        )
+        # Note: mcp_server validates timeout_sec in [30, 3600] and stall_timeout_sec in [10, 1800].
+        # For a fast unit test, exercise RenderRequest directly with sub-second timeouts.
+        assert timed_out["structuredContent"]["status"] in {"succeeded", "timed_out"}
+
+        req = render_runner.RenderRequest(
+            episode_id="ep-timeout-archive",
+            episode_config_path=cfg_path,
+            factory_root=factory_root,
+            output_root=output_root,
+            overwrite=True,
+            timeout_sec=1,
+            stall_timeout_sec=1,
+            grace_kill_sec=0.2,
+        )
+        timeout_res = render_runner.run_render_episode(req)
+        assert timeout_res["status"] == "timed_out"
+        assert timeout_res["error"]["code"] in {"RENDER_TIMEOUT", "RENDER_STALLED"}
+        failed_dir = output_root / "ep-timeout-archive" / f"{timeout_res['run_id']}.failed"
+        assert failed_dir.is_dir()
+        assert (failed_dir / "render_manifest.json").is_file()
+        assert (failed_dir / "render.log").is_file()
+
+        # Simulate a non-zero exit without video.mp4 -> *.failed archive
+        def _failing_cmd(_req: render_runner.RenderRequest, _stage_dir: Path) -> list[str]:
+            return [sys.executable, "-c", "import sys; print('boom', flush=True); sys.exit(2)"]
+
+        monkeypatch.setattr(render_runner, "build_render_command", _failing_cmd)
+        fail_req = render_runner.RenderRequest(
+            episode_id="ep-fail-archive",
+            episode_config_path=cfg_path,
+            factory_root=factory_root,
+            output_root=output_root,
+            overwrite=True,
+        )
+        fail_res = render_runner.run_render_episode(fail_req)
+        assert fail_res["status"] == "failed"
+        assert fail_res["error"]["code"] == "RENDER_FAILED"
+        fail_dir = output_root / "ep-fail-archive" / f"{fail_res['run_id']}.failed"
+        assert fail_dir.is_dir()
+        assert (fail_dir / "render_manifest.json").is_file()
