@@ -3,7 +3,8 @@
 Exposes:
 - `plan_episode`: builds a structured episode plan matching `contracts/episode.schema.json`.
 - `validate_episode_schema`: validates an episode JSON payload against `contracts/episode.schema.json`.
-- `render_episode`: validates and runs an episode render via `render_runner.py`.
+- `guard_content`: runs deterministic pre-render/pre-publish safety & hygiene checks.
+- `render_episode`: validates, guards, and runs an episode render via `render_runner.py`.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from content_guard_adapter import guard_episode_content
 from orchestrator_skeleton import build_episode_plan
 from render_runner import RenderRequest, run_render_episode
 
@@ -130,8 +132,24 @@ def tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "guard_content",
+            "description": "Run deterministic safety, secret, and copy hygiene checks on an episode config.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["episode"],
+                "additionalProperties": False,
+                "properties": {
+                    "episode": schema,
+                    "strict": {"type": "boolean", "default": False},
+                    "max_title_len": {"type": "integer", "minimum": 10, "maximum": 500, "default": 80},
+                    "max_narration_chars": {"type": "integer", "minimum": 100, "maximum": 50000, "default": 4000},
+                    "banned_terms": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        {
             "name": "render_episode",
-            "description": "Validate an episode config and render video/artifacts via render_runner.py.",
+            "description": "Validate, guard, and render video/artifacts via render_runner.py.",
             "inputSchema": {
                 "type": "object",
                 "required": ["episode_id", "episode_config_path", "factory_root"],
@@ -146,6 +164,8 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "fps": {"type": "integer", "enum": [24, 30, 60], "default": 30},
                     "dry_run": {"type": "boolean", "default": False},
                     "overwrite": {"type": "boolean", "default": False},
+                    "guard_strict": {"type": "boolean", "default": False},
+                    "skip_guard": {"type": "boolean", "default": False},
                     "timeout_sec": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 900},
                     "stall_timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 180},
                     "backend": {"type": "string", "enum": ["placeholder", "remotion"], "default": "placeholder"},
@@ -156,6 +176,42 @@ def tool_definitions() -> list[dict[str, Any]]:
             },
         },
     ]
+
+
+def _handle_guard_content(arguments: dict[str, Any]) -> dict[str, Any]:
+    if "episode" not in arguments:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid arguments: 'episode' is required."}],
+        }
+
+    strict = bool(arguments.get("strict", False))
+    max_title_len = arguments.get("max_title_len", 80)
+    if isinstance(max_title_len, bool) or not isinstance(max_title_len, int) or not (10 <= max_title_len <= 500):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid max_title_len: expected integer in [10, 500]."}]}
+
+    max_narration_chars = arguments.get("max_narration_chars", 4000)
+    if isinstance(max_narration_chars, bool) or not isinstance(max_narration_chars, int) or not (100 <= max_narration_chars <= 50000):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid max_narration_chars: expected integer in [100, 50000]."}]}
+
+    banned_terms = arguments.get("banned_terms")
+    if banned_terms is not None and (
+        not isinstance(banned_terms, list) or not all(isinstance(t, str) for t in banned_terms)
+    ):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid banned_terms: expected a list of strings."}]}
+
+    report = guard_episode_content(
+        arguments.get("episode"),
+        strict=strict,
+        max_title_len=max_title_len,
+        max_narration_chars=max_narration_chars,
+        banned_terms=banned_terms,
+    )
+    return {
+        "isError": not report["passed"],
+        "structuredContent": report,
+        "content": [{"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}],
+    }
 
 
 def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -212,6 +268,27 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
             "structuredContent": result,
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
         }
+
+    skip_guard = bool(arguments.get("skip_guard", False))
+    guard_strict = bool(arguments.get("guard_strict", False))
+    if not skip_guard:
+        guard_report = guard_episode_content(episode_payload, strict=guard_strict)
+        if not guard_report["passed"]:
+            result = {
+                "status": "guard_failed",
+                "episode_id": episode_id,
+                "guard_report": guard_report,
+                "error": {
+                    "code": "CONTENT_GUARD_FAILED",
+                    "message": f"Guard failed with {len(guard_report['violations'])} violations and {len(guard_report['warnings'])} warnings.",
+                    "recoverable": True,
+                },
+            }
+            return {
+                "isError": True,
+                "structuredContent": result,
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+            }
 
     aspect_ratio = arguments.get("aspect_ratio", "16:9")
     if aspect_ratio not in {"16:9", "9:16", "3:4"}:
@@ -318,6 +395,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "structuredContent": result,
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
         }
+
+    if name == "guard_content":
+        return _handle_guard_content(arguments)
 
     if name == "render_episode":
         return _handle_render_episode(arguments)

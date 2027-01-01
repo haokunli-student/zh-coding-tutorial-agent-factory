@@ -19,13 +19,29 @@
     },
     {
       "name": "guard_content",
-      "description": "Run content safety and formatting checks before rendering or publishing.",
+      "description": "Run deterministic safety, secret, and copy hygiene checks before rendering or publishing.",
+      "entrypoint": "agent/content_guard_adapter.py",
       "upstream_ref": "tools/weixin-channels/content_guard.py",
-      "side_effects": "none"
+      "side_effects": "none",
+      "input_schema": {
+        "type": "object",
+        "required": ["episode"],
+        "additionalProperties": false,
+        "properties": {
+          "episode": { "type": "object" },
+          "strict": { "type": "boolean", "default": false },
+          "max_title_len": { "type": "integer", "minimum": 10, "maximum": 500, "default": 80 },
+          "max_narration_chars": { "type": "integer", "minimum": 100, "maximum": 50000, "default": 4000 },
+          "banned_terms": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "output_contract": {
+        "fields": ["passed", "strict", "violations", "warnings", "stats"]
+      }
     },
     {
       "name": "render_episode",
-      "description": "Validate episode config and render 1080p tutorial video and artifacts via render_runner.py.",
+      "description": "Validate, guard, and render 1080p tutorial video and artifacts via render_runner.py.",
       "entrypoint": "agent/render_runner.py",
       "upstream_ref": "episode.config.json + src/ + remotion.config.ts",
       "side_effects": "filesystem_write",
@@ -45,6 +61,8 @@
           "fps": { "type": "integer", "enum": [24, 30, 60], "default": 30 },
           "dry_run": { "type": "boolean", "default": false },
           "overwrite": { "type": "boolean", "default": false },
+          "guard_strict": { "type": "boolean", "default": false },
+          "skip_guard": { "type": "boolean", "default": false },
           "timeout_sec": { "type": "integer", "minimum": 30, "maximum": 3600, "default": 900 },
           "stall_timeout_sec": { "type": "integer", "minimum": 10, "maximum": 1800, "default": 180 },
           "backend": { "type": "string", "enum": ["placeholder", "remotion"], "default": "placeholder" },
@@ -54,7 +72,7 @@
         }
       },
       "output_contract": {
-        "status": ["succeeded", "cached", "validation_failed", "timed_out", "failed", "dry_run"],
+        "status": ["succeeded", "cached", "validation_failed", "guard_failed", "timed_out", "failed", "dry_run"],
         "fields": ["episode_id", "run_id", "idempotency_key", "duration_ms", "exit_code", "artifacts", "metrics", "error"]
       }
     },

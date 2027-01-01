@@ -105,7 +105,7 @@ def test_stdio_initialize_tools_list_and_call_plan_and_validate() -> None:
 
     tools_resp = lines[1]
     tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
-    assert tool_names == {"plan_episode", "validate_episode_schema", "render_episode"}
+    assert tool_names == {"plan_episode", "validate_episode_schema", "guard_content", "render_episode"}
 
     plan_resp = lines[2]
     plan_payload = plan_resp["result"]["structuredContent"]
@@ -429,3 +429,86 @@ def test_render_episode_backend_entry_point_and_composition_validation_and_passt
         assert captured["composition_id"] == "CustomTutorial"
         assert captured["remotion_concurrency"] == 4
         assert isinstance(captured["props_path"], Path) and captured["props_path"].is_file()
+
+
+def test_guard_content_tool_and_render_pre_guard() -> None:
+    # 1. Secret detection blocks guard_content
+    secret_res = mcp_server.call_tool(
+        "guard_content",
+        {
+            "episode": {
+                "episode_id": "ep-sec",
+                "title": "Demo",
+                "language": "zh-CN",
+                "sections": [{"id": "s1", "narration": "token sk-1234567890abcdefghijklmnop"}],
+            }
+        },
+    )
+    assert secret_res["isError"] is True
+    assert secret_res["structuredContent"]["passed"] is False
+    assert any(v["code"] == "SECRET_EXPOSURE" for v in secret_res["structuredContent"]["violations"])
+
+    # 2. Strict mode turns absolute promise warning into failure
+    warn_res = mcp_server.call_tool(
+        "guard_content",
+        {
+            "strict": True,
+            "episode": {
+                "episode_id": "ep-warn",
+                "title": "Demo",
+                "language": "zh-CN",
+                "sections": [{"id": "s1", "narration": "这个方法 100% 有效"}],
+            },
+        },
+    )
+    assert warn_res["isError"] is True
+    assert warn_res["structuredContent"]["passed"] is False
+    assert any(w["code"] == "ABSOLUTE_CLAIM" for w in warn_res["structuredContent"]["warnings"])
+
+    # 3. Render pre-guard blocks before touching output_root
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        factory_root = tmp_path / "factory"
+        factory_root.mkdir()
+        output_root = tmp_path / "artifacts"
+
+        cfg_path = tmp_path / "ep_warn.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "episode_id": "ep-guard-block",
+                    "title": "Guard block test",
+                    "language": "zh-CN",
+                    "sections": [{"id": "s1", "narration": "保证暴富的脚本"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        blocked = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-guard-block",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "output_root": str(output_root),
+            },
+        )
+        assert blocked["isError"] is True
+        assert blocked["structuredContent"]["status"] == "guard_failed"
+        assert blocked["structuredContent"]["error"]["code"] == "CONTENT_GUARD_FAILED"
+        assert not (output_root / "ep-guard-block").exists()
+
+        # skip_guard=True bypasses pre-guard for explicit override
+        bypassed = mcp_server.call_tool(
+            "render_episode",
+            {
+                "episode_id": "ep-guard-block",
+                "episode_config_path": str(cfg_path),
+                "factory_root": str(factory_root),
+                "output_root": str(output_root),
+                "skip_guard": True,
+            },
+        )
+        assert bypassed.get("isError") is not True
+        assert bypassed["structuredContent"]["status"] == "succeeded"
