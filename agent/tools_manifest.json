@@ -1,0 +1,42 @@
+{
+  "name": "zh-coding-tutorial-agent-factory",
+  "version": "0.1.0",
+  "description": "MCP-compatible tool manifest for turning zh-coding-tutorial-factory into an Agent workflow.",
+  "source_repo": "haokunli-student/zh-coding-tutorial-factory",
+  "tools": [
+    {
+      "name": "plan_episode",
+      "description": "Generate a structured episode configuration conforming to contracts/episode.schema.json.",
+      "input_schema": {
+        "type": "object",
+        "required": ["topic"],
+        "properties": {
+          "topic": { "type": "string" },
+          "aspect_ratio": { "type": "string", "enum": ["16:9", "9:16", "3:4"] }
+        }
+      },
+      "output_contract": "JSON object matching contracts/episode.schema.json"
+    },
+    {
+      "name": "guard_content",
+      "description": "Run content safety and formatting checks before rendering or publishing.",
+      "upstream_ref": "tools/weixin-channels/content_guard.py",
+      "side_effects": "none"
+    },
+    {
+      "name": "render_episode",
+      "description": "Render 1080p tutorial video and covers using the Remotion/React factory pipeline.",
+      "upstream_ref": "episode.config.json + src/ + remotion.config.ts",
+      "side_effects": "filesystem_write"
+    },
+    {
+      "name": "publish_channel",
+      "description": "Dispatch rendered assets to a target social channel behind an explicit approval flag.",
+      "upstream_refs": [
+        "tools/weixin-channels/web_publisher.py",
+        "tools/xiaohongshu/web_publisher.py"
+      ],
+      "requires_approval": true
+    }
+  ]
+}
