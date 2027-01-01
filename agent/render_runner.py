@@ -2,14 +2,17 @@
 
 Implements:
 - Deterministic idempotency hashing over normalized episode spec + render params
+- Per-episode file locking (`.lock`) to avoid concurrent staging/latest.json races
 - Atomic staging directory (`*.tmp`) promotion into `<output_root>/<episode_id>/<run_id>/`
-- Cross-platform process-group timeout termination (POSIX session/PGID, Windows CREATE_NEW_PROCESS_GROUP)
-- Bounded `render.log` output and `render_manifest.json` metadata
+- Retention pruning for old succeeded and `.failed` run directories
+- Cross-platform process-group timeout termination (POSIX session/PGID, Windows taskkill / CTRL_BREAK_EVENT)
+- Multi-artifact collection (`video.mp4`, optional `cover.png`) + `render_manifest.json`
 - Pluggable render backend (`placeholder` for zero-dep tests, `remotion` for CLI rendering)
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -21,7 +24,9 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+from props_adapter import build_factory_input_props, validate_factory_entrypoint
 
 RESOLUTION_DIMENSIONS: dict[tuple[str, str], tuple[int, int]] = {
     ("16:9", "1080p"): (1920, 1080),
@@ -51,6 +56,14 @@ class RenderRequest:
     entry_point: str = "src/index.ts"
     composition_id: str = "TutorialEpisode"
     remotion_concurrency: int | None = None
+    keep_succeeded: int = 3
+    keep_failed: int = 3
+    require_entrypoint: bool = False
+    lock_timeout_sec: float = 5.0
+
+
+class RenderLockError(RuntimeError):
+    """Raised when a per-episode render lock cannot be acquired in time."""
 
 
 def resolve_dimensions(aspect_ratio: str, resolution: str) -> tuple[int, int]:
@@ -89,14 +102,81 @@ def _resolve_within(base: Path, candidate: Path) -> Path:
     return resolved_cand
 
 
+@contextlib.contextmanager
+def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
+    lock_path = episode_dir / ".render.lock"
+    deadline = time.monotonic() + timeout_sec
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise RenderLockError(f"Timed out acquiring lock for {episode_dir}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
+
+
+def prune_episode_runs(episode_dir: Path, *, keep_succeeded: int = 3, keep_failed: int = 3) -> list[str]:
+    """Prune old succeeded and .failed run directories while keeping latest.json target."""
+    removed: list[str] = []
+    latest_run_id: str | None = None
+    latest_path = episode_dir / "latest.json"
+    if latest_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            latest_run_id = json.loads(latest_path.read_text(encoding="utf-8")).get("run_id")
+
+    succeeded_dirs: list[Path] = []
+    failed_dirs: list[Path] = []
+    for entry in episode_dir.iterdir():
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        if entry.name.endswith(".failed"):
+            failed_dirs.append(entry)
+        else:
+            succeeded_dirs.append(entry)
+
+    succeeded_dirs.sort(key=lambda p: p.name, reverse=True)
+    failed_dirs.sort(key=lambda p: p.name, reverse=True)
+
+    protected = {latest_run_id} if latest_run_id else set()
+    kept_ok = 0
+    for d in succeeded_dirs:
+        if d.name in protected or kept_ok < keep_succeeded:
+            kept_ok += 1
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        removed.append(d.name)
+
+    for d in failed_dirs[keep_failed:]:
+        shutil.rmtree(d, ignore_errors=True)
+        removed.append(d.name)
+
+    return removed
+
+
 def _terminate_process_group(proc: subprocess.Popen[bytes], grace_sec: float) -> None:
     if proc.poll() is not None:
         return
     try:
         if os.name == "nt":
-            proc.send_signal(signal.CTRL_BREAK_EVENT)
-        else:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
     except ProcessLookupError:
         return
 
@@ -220,6 +300,31 @@ def build_render_command(
     return cmd
 
 
+def _collect_artifacts_and_metrics(run_dir: Path, props_path: Path, *, include_video: bool) -> tuple[dict[str, str], dict[str, Any]]:
+    artifacts: dict[str, str] = {
+        "manifest_path": str(run_dir / "render_manifest.json"),
+        "props_path": str(props_path),
+    }
+    log_path = run_dir / "render.log"
+    if log_path.is_file():
+        artifacts["log_path"] = str(log_path)
+
+    metrics: dict[str, Any] = {}
+    if include_video:
+        video_path = run_dir / "video.mp4"
+        artifacts["video_path"] = str(video_path)
+        metrics["video_bytes"] = video_path.stat().st_size
+        metrics["video_sha256"] = _sha256_file(video_path)
+
+    cover_path = run_dir / "cover.png"
+    if cover_path.is_file() and cover_path.stat().st_size > 0:
+        artifacts["cover_path"] = str(cover_path)
+        metrics["cover_bytes"] = cover_path.stat().st_size
+        metrics["cover_sha256"] = _sha256_file(cover_path)
+
+    return artifacts, metrics
+
+
 def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str, Any]:
     started_monotonic = time.monotonic()
     started_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -233,67 +338,236 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
     episode_payload = json.loads(req.episode_config_path.read_text(encoding="utf-8"))
     idem_key = compute_idempotency_key(episode_payload, req)
 
-    if not req.overwrite and not req.dry_run:
-        cached = _find_cached_run(episode_dir, idem_key)
-        if cached is not None:
-            video_path: Path = cached["video_path"]
-            return {
-                "status": "cached",
+    try:
+        lock_ctx = _episode_lock(episode_dir, req.lock_timeout_sec)
+        with lock_ctx:
+            if not req.overwrite and not req.dry_run:
+                cached = _find_cached_run(episode_dir, idem_key)
+                if cached is not None:
+                    video_path: Path = cached["video_path"]
+                    artifacts, metrics = _collect_artifacts_and_metrics(
+                        cached["run_dir"],
+                        cached["run_dir"] / "episode.props.json",
+                        include_video=True,
+                    )
+                    metrics["video_bytes"] = video_path.stat().st_size
+                    metrics["video_sha256"] = _sha256_file(video_path)
+                    return {
+                        "status": "cached",
+                        "episode_id": req.episode_id,
+                        "run_id": cached["run_id"],
+                        "idempotency_key": idem_key,
+                        "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+                        "exit_code": 0,
+                        "artifacts": artifacts,
+                        "metrics": metrics,
+                        "error": None,
+                    }
+
+            final_dir = episode_dir / run_id
+            stage_dir = episode_dir / f".{run_id}.tmp"
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_dir.mkdir(parents=True, exist_ok=True)
+
+            factory_props = build_factory_input_props(
+                episode_payload,
+                aspect_ratio=req.aspect_ratio,
+                resolution=req.resolution,
+                fps=req.fps,
+            )
+            props_path = stage_dir / "episode.props.json"
+            props_path.write_text(
+                json.dumps(factory_props, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            entry_errors = validate_factory_entrypoint(req.factory_root, req.entry_point) if req.require_entrypoint else []
+            try:
+                if entry_errors:
+                    raise FileNotFoundError("; ".join(entry_errors))
+                cmd = build_render_command(req, stage_dir, props_path=props_path)
+            except (FileNotFoundError, ValueError) as exc:
+                error_obj = {
+                    "code": "RENDER_SETUP_ERROR",
+                    "message": str(exc),
+                    "recoverable": False,
+                }
+                manifest = {
+                    "status": "failed",
+                    "episode_id": req.episode_id,
+                    "run_id": run_id,
+                    "idempotency_key": idem_key,
+                    "backend": req.backend,
+                    "props_path": str(props_path),
+                    "exit_code": None,
+                    "command": None,
+                    "error": error_obj,
+                }
+                (stage_dir / "render_manifest.json").write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                failed_dir = episode_dir / f"{run_id}.failed"
+                if failed_dir.exists():
+                    shutil.rmtree(failed_dir, ignore_errors=True)
+                stage_dir.rename(failed_dir)
+                pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed)
+                artifacts, metrics = _collect_artifacts_and_metrics(
+                    failed_dir, failed_dir / "episode.props.json", include_video=False
+                )
+                return {
+                    "status": "failed",
+                    "episode_id": req.episode_id,
+                    "run_id": run_id,
+                    "idempotency_key": idem_key,
+                    "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+                    "exit_code": None,
+                    "artifacts": artifacts,
+                    "metrics": metrics,
+                    "pruned_runs": pruned,
+                    "error": error_obj,
+                }
+
+            log_path = stage_dir / "render.log"
+
+            if req.dry_run:
+                manifest = {
+                    "status": "dry_run",
+                    "episode_id": req.episode_id,
+                    "run_id": run_id,
+                    "idempotency_key": idem_key,
+                    "backend": req.backend,
+                    "props_path": str(props_path),
+                    "command": cmd,
+                    "factory_root": str(req.factory_root.resolve()),
+                }
+                (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                stage_dir.rename(final_dir)
+                artifacts, metrics = _collect_artifacts_and_metrics(
+                    final_dir, final_dir / "episode.props.json", include_video=False
+                )
+                return {
+                    "status": "dry_run",
+                    "episode_id": req.episode_id,
+                    "run_id": run_id,
+                    "idempotency_key": idem_key,
+                    "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+                    "exit_code": 0,
+                    "artifacts": artifacts,
+                    "metrics": metrics,
+                    "error": None,
+                }
+
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(req.factory_root.resolve()),
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "env": _build_render_env(),
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            timed_out = False
+            stalled = False
+            exit_code: int | None = None
+            last_output_at = time.monotonic()
+
+            with log_path.open("wb") as log_fp:
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+                assert proc.stdout is not None
+                if hasattr(os, "set_blocking"):
+                    os.set_blocking(proc.stdout.fileno(), False)
+
+                try:
+                    while True:
+                        now = time.monotonic()
+                        if now - started_monotonic > req.timeout_sec:
+                            timed_out = True
+                            _terminate_process_group(proc, req.grace_kill_sec)
+                            break
+                        if now - last_output_at > req.stall_timeout_sec:
+                            stalled = True
+                            _terminate_process_group(proc, req.grace_kill_sec)
+                            break
+
+                        chunk = proc.stdout.read(4096)
+                        if chunk:
+                            log_fp.write(chunk)
+                            log_fp.flush()
+                            last_output_at = now
+                        elif proc.poll() is not None:
+                            rest = proc.stdout.read()
+                            if rest:
+                                log_fp.write(rest)
+                                log_fp.flush()
+                            break
+                        else:
+                            time.sleep(0.1)
+                finally:
+                    exit_code = proc.poll()
+                    if exit_code is None:
+                        _terminate_process_group(proc, req.grace_kill_sec)
+                        exit_code = proc.wait()
+
+            video_stage_path = stage_dir / "video.mp4"
+            render_ok = (not timed_out) and (not stalled) and (exit_code == 0) and video_stage_path.exists() and video_stage_path.stat().st_size > 0
+
+            status = "succeeded" if render_ok else ("timed_out" if (timed_out or stalled) else "failed")
+            error_obj = None
+            if not render_ok:
+                error_obj = {
+                    "code": "RENDER_STALLED" if stalled else ("RENDER_TIMEOUT" if timed_out else "RENDER_FAILED"),
+                    "message": f"Render exited with code={exit_code}, timed_out={timed_out}, stalled={stalled}",
+                    "recoverable": True,
+                }
+
+            manifest = {
+                "status": status,
                 "episode_id": req.episode_id,
-                "run_id": cached["run_id"],
+                "run_id": run_id,
+                "idempotency_key": idem_key,
+                "backend": req.backend,
+                "props_path": str(props_path),
+                "exit_code": exit_code,
+                "command": cmd,
+                "error": error_obj,
+            }
+            (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+            target_dir = final_dir if render_ok else (episode_dir / f"{run_id}.failed")
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+            stage_dir.rename(target_dir)
+
+            artifacts, metrics = _collect_artifacts_and_metrics(
+                target_dir, target_dir / "episode.props.json", include_video=render_ok
+            )
+
+            if render_ok:
+                latest_payload = {"run_id": run_id, "idempotency_key": idem_key, "video_path": artifacts["video_path"]}
+                tmp_latest = episode_dir / f".latest.{run_id}.tmp"
+                tmp_latest.write_text(json.dumps(latest_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                tmp_latest.replace(episode_dir / "latest.json")
+
+            pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed)
+
+            return {
+                "status": status,
+                "episode_id": req.episode_id,
+                "run_id": run_id,
                 "idempotency_key": idem_key,
                 "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
-                "exit_code": 0,
-                "artifacts": {
-                    "video_path": str(video_path),
-                    "manifest_path": str(cached["manifest_path"]),
-                },
-                "metrics": {
-                    "video_bytes": video_path.stat().st_size,
-                    "video_sha256": _sha256_file(video_path),
-                },
-                "error": None,
+                "exit_code": exit_code,
+                "artifacts": artifacts,
+                "metrics": metrics,
+                "pruned_runs": pruned,
+                "error": error_obj,
             }
-
-    final_dir = episode_dir / run_id
-    stage_dir = episode_dir / f".{run_id}.tmp"
-    if stage_dir.exists():
-        shutil.rmtree(stage_dir, ignore_errors=True)
-    stage_dir.mkdir(parents=True, exist_ok=True)
-
-    props_path = stage_dir / "episode.props.json"
-    props_path.write_text(
-        json.dumps(episode_payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-    try:
-        cmd = build_render_command(req, stage_dir, props_path=props_path)
-    except (FileNotFoundError, ValueError) as exc:
-        error_obj = {
-            "code": "RENDER_SETUP_ERROR",
-            "message": str(exc),
-            "recoverable": False,
-        }
-        manifest = {
-            "status": "failed",
-            "episode_id": req.episode_id,
-            "run_id": run_id,
-            "idempotency_key": idem_key,
-            "backend": req.backend,
-            "props_path": str(props_path),
-            "exit_code": None,
-            "command": None,
-            "error": error_obj,
-        }
-        (stage_dir / "render_manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        failed_dir = episode_dir / f"{run_id}.failed"
-        if failed_dir.exists():
-            shutil.rmtree(failed_dir, ignore_errors=True)
-        stage_dir.rename(failed_dir)
+    except RenderLockError as exc:
+        error_obj = {"code": "RENDER_LOCK_TIMEOUT", "message": str(exc), "recoverable": True}
         return {
             "status": "failed",
             "episode_id": req.episode_id,
@@ -301,155 +575,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             "idempotency_key": idem_key,
             "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
             "exit_code": None,
-            "artifacts": {
-                "manifest_path": str(failed_dir / "render_manifest.json"),
-                "props_path": str(failed_dir / "episode.props.json"),
-            },
+            "artifacts": {},
             "metrics": {},
             "error": error_obj,
         }
-
-    log_path = stage_dir / "render.log"
-
-    if req.dry_run:
-        manifest = {
-            "status": "dry_run",
-            "episode_id": req.episode_id,
-            "run_id": run_id,
-            "idempotency_key": idem_key,
-            "backend": req.backend,
-            "props_path": str(props_path),
-            "command": cmd,
-            "factory_root": str(req.factory_root.resolve()),
-        }
-        (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        stage_dir.rename(final_dir)
-        return {
-            "status": "dry_run",
-            "episode_id": req.episode_id,
-            "run_id": run_id,
-            "idempotency_key": idem_key,
-            "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
-            "exit_code": 0,
-            "artifacts": {
-                "manifest_path": str(final_dir / "render_manifest.json"),
-                "props_path": str(final_dir / "episode.props.json"),
-            },
-            "metrics": {},
-            "error": None,
-        }
-
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(req.factory_root.resolve()),
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-        "env": _build_render_env(),
-    }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    timed_out = False
-    stalled = False
-    exit_code: int | None = None
-    last_output_at = time.monotonic()
-
-    with log_path.open("wb") as log_fp:
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-        assert proc.stdout is not None
-        if hasattr(os, "set_blocking"):
-            os.set_blocking(proc.stdout.fileno(), False)
-
-        try:
-            while True:
-                now = time.monotonic()
-                if now - started_monotonic > req.timeout_sec:
-                    timed_out = True
-                    _terminate_process_group(proc, req.grace_kill_sec)
-                    break
-                if now - last_output_at > req.stall_timeout_sec:
-                    stalled = True
-                    _terminate_process_group(proc, req.grace_kill_sec)
-                    break
-
-                chunk = proc.stdout.read(4096)
-                if chunk:
-                    log_fp.write(chunk)
-                    log_fp.flush()
-                    last_output_at = now
-                elif proc.poll() is not None:
-                    rest = proc.stdout.read()
-                    if rest:
-                        log_fp.write(rest)
-                        log_fp.flush()
-                    break
-                else:
-                    time.sleep(0.1)
-        finally:
-            exit_code = proc.poll()
-            if exit_code is None:
-                _terminate_process_group(proc, req.grace_kill_sec)
-                exit_code = proc.wait()
-
-    video_stage_path = stage_dir / "video.mp4"
-    render_ok = (not timed_out) and (not stalled) and (exit_code == 0) and video_stage_path.exists() and video_stage_path.stat().st_size > 0
-
-    status = "succeeded" if render_ok else ("timed_out" if (timed_out or stalled) else "failed")
-    error_obj = None
-    if not render_ok:
-        error_obj = {
-            "code": "RENDER_STALLED" if stalled else ("RENDER_TIMEOUT" if timed_out else "RENDER_FAILED"),
-            "message": f"Render exited with code={exit_code}, timed_out={timed_out}, stalled={stalled}",
-            "recoverable": True,
-        }
-
-    manifest = {
-        "status": status,
-        "episode_id": req.episode_id,
-        "run_id": run_id,
-        "idempotency_key": idem_key,
-        "backend": req.backend,
-        "props_path": str(props_path),
-        "exit_code": exit_code,
-        "command": cmd,
-        "error": error_obj,
-    }
-    (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    # Promote staging dir atomically; failed runs are kept under a suffixed dir for inspection.
-    target_dir = final_dir if render_ok else (episode_dir / f"{run_id}.failed")
-    if target_dir.exists():
-        shutil.rmtree(target_dir, ignore_errors=True)
-    stage_dir.rename(target_dir)
-
-    artifacts: dict[str, str] = {
-        "manifest_path": str(target_dir / "render_manifest.json"),
-        "log_path": str(target_dir / "render.log"),
-        "props_path": str(target_dir / "episode.props.json"),
-    }
-    metrics: dict[str, Any] = {}
-
-    if render_ok:
-        video_final = target_dir / "video.mp4"
-        artifacts["video_path"] = str(video_final)
-        metrics = {
-            "video_bytes": video_final.stat().st_size,
-            "video_sha256": _sha256_file(video_final),
-        }
-        latest_payload = {"run_id": run_id, "idempotency_key": idem_key, "video_path": str(video_final)}
-        tmp_latest = episode_dir / f".latest.{run_id}.tmp"
-        tmp_latest.write_text(json.dumps(latest_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp_latest.replace(episode_dir / "latest.json")
-
-    return {
-        "status": status,
-        "episode_id": req.episode_id,
-        "run_id": run_id,
-        "idempotency_key": idem_key,
-        "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
-        "exit_code": exit_code,
-        "artifacts": artifacts,
-        "metrics": metrics,
-        "error": error_obj,
-    }

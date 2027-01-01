@@ -1,4 +1,4 @@
-"""Approval-gated publish validator & dry-run planner for social channels.
+"""Approval-gated publish validator, audit ledger, and dry-run planner for social channels.
 
 Mirrors the upstream publishing adapters in `zh-coding-tutorial-factory`
 (`tools/weixin-channels/web_publisher.py`, `tools/xiaohongshu/web_publisher.py`)
@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,44 @@ def compute_approval_token(
     return f"appr_{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
+def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
+    """Append an audit event to a JSONL ledger."""
+    audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        **record,
+    }
+    with audit_log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def read_publish_audit(
+    audit_log_path: Path,
+    *,
+    episode_id: str | None = None,
+    channel: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Read recent publish audit records from JSONL ledger."""
+    if not audit_log_path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    for line in audit_log_path.read_text(encoding="utf-8").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            item = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if episode_id and item.get("episode_id") != episode_id:
+            continue
+        if channel and item.get("channel") != channel:
+            continue
+        records.append(item)
+    return records[-limit:]
+
+
 def evaluate_publish_request(
     *,
     episode_id: str,
@@ -62,6 +101,7 @@ def evaluate_publish_request(
     approval_token: str | None = None,
     episode_config_path_raw: str | None = None,
     guard_strict: bool = False,
+    audit_log_path: Path | None = None,
 ) -> dict[str, Any]:
     """Validate artifacts, content guard, and explicit approval gate for publishing."""
     errors: list[str] = []
@@ -108,7 +148,7 @@ def evaluate_publish_request(
     )
 
     if errors:
-        return {
+        result = {
             "status": "validation_failed",
             "requires_approval": True,
             "approved": approved,
@@ -130,9 +170,8 @@ def evaluate_publish_request(
                 "recoverable": True,
             },
         }
-
-    if dry_run:
-        return {
+    elif dry_run:
+        result = {
             "status": "dry_run_passed",
             "requires_approval": True,
             "approved": approved,
@@ -150,9 +189,8 @@ def evaluate_publish_request(
             "errors": [],
             "error": None,
         }
-
-    if not approved:
-        return {
+    elif not approved:
+        result = {
             "status": "approval_required",
             "requires_approval": True,
             "approved": False,
@@ -174,9 +212,8 @@ def evaluate_publish_request(
                 "recoverable": True,
             },
         }
-
-    if not approval_token or approval_token.strip() != expected_token:
-        return {
+    elif not approval_token or approval_token.strip() != expected_token:
+        result = {
             "status": "approval_mismatch",
             "requires_approval": True,
             "approved": True,
@@ -198,26 +235,41 @@ def evaluate_publish_request(
                 "recoverable": True,
             },
         }
+    else:
+        result = {
+            "status": "approved_handoff",
+            "requires_approval": True,
+            "approved": True,
+            "dry_run": False,
+            "episode_id": episode_id,
+            "channel": channel,
+            "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
+            "approval_token": approval_token.strip(),
+            "artifacts": {
+                "path": str(artifact_path),
+                "exists": True,
+                "bytes": artifact_bytes,
+            },
+            "guard_report": guard_report,
+            "handoff": {
+                "mode": "manual_or_external_adapter",
+                "note": "Approval verified; invoke upstream publisher outside MCP or via explicit runner.",
+            },
+            "errors": [],
+            "error": None,
+        }
 
-    return {
-        "status": "approved_handoff",
-        "requires_approval": True,
-        "approved": True,
-        "dry_run": False,
-        "episode_id": episode_id,
-        "channel": channel,
-        "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-        "approval_token": approval_token.strip(),
-        "artifacts": {
-            "path": str(artifact_path),
-            "exists": True,
-            "bytes": artifact_bytes,
-        },
-        "guard_report": guard_report,
-        "handoff": {
-            "mode": "manual_or_external_adapter",
-            "note": "Approval verified; invoke upstream publisher outside MCP or via explicit runner.",
-        },
-        "errors": [],
-        "error": None,
-    }
+    if audit_log_path is not None:
+        append_publish_audit(
+            audit_log_path,
+            {
+                "episode_id": episode_id,
+                "channel": channel,
+                "status": result["status"],
+                "approved": approved,
+                "dry_run": dry_run,
+                "artifact_path": str(artifact_path),
+                "approval_token": result.get("approval_token") or result.get("expected_approval_token"),
+            },
+        )
+    return result

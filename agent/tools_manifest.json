@@ -1,6 +1,6 @@
 {
   "name": "zh-coding-tutorial-agent-factory",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP-compatible tool manifest for turning zh-coding-tutorial-factory into an Agent workflow.",
   "source_repo": "haokunli-student/zh-coding-tutorial-factory",
   "tools": [
@@ -63,6 +63,9 @@
           "overwrite": { "type": "boolean", "default": false },
           "guard_strict": { "type": "boolean", "default": false },
           "skip_guard": { "type": "boolean", "default": false },
+          "require_entrypoint": { "type": "boolean", "default": false },
+          "keep_succeeded": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3 },
+          "keep_failed": { "type": "integer", "minimum": 0, "maximum": 50, "default": 3 },
           "timeout_sec": { "type": "integer", "minimum": 30, "maximum": 3600, "default": 900 },
           "stall_timeout_sec": { "type": "integer", "minimum": 10, "maximum": 1800, "default": 180 },
           "backend": { "type": "string", "enum": ["placeholder", "remotion"], "default": "placeholder" },
@@ -73,7 +76,7 @@
       },
       "output_contract": {
         "status": ["succeeded", "cached", "validation_failed", "guard_failed", "timed_out", "failed", "dry_run"],
-        "fields": ["episode_id", "run_id", "idempotency_key", "duration_ms", "exit_code", "artifacts", "metrics", "error"]
+        "fields": ["episode_id", "run_id", "idempotency_key", "duration_ms", "exit_code", "artifacts", "metrics", "pruned_runs", "error"]
       }
     },
     {
@@ -84,7 +87,7 @@
         "tools/weixin-channels/web_publisher.py",
         "tools/xiaohongshu/web_publisher.py"
       ],
-      "side_effects": "none",
+      "side_effects": "filesystem_write",
       "requires_approval": true,
       "input_schema": {
         "type": "object",
@@ -95,6 +98,7 @@
           "channel": { "type": "string", "enum": ["bilibili", "weixin-channels", "xiaohongshu"] },
           "artifact_path": { "type": "string" },
           "episode_config_path": { "type": "string" },
+          "audit_log_path": { "type": "string" },
           "dry_run": { "type": "boolean", "default": true },
           "approved": { "type": "boolean", "default": false },
           "approval_token": { "type": "string" },
@@ -103,6 +107,26 @@
       },
       "output_contract": {
         "status": ["dry_run_passed", "validation_failed", "approval_required", "approval_mismatch", "approved_handoff"]
+      }
+    },
+    {
+      "name": "get_publish_readback",
+      "description": "Read-only query over the local JSONL publish audit ledger.",
+      "entrypoint": "agent/publish_gate.py",
+      "upstream_ref": "tools/weixin-channels/platform_readback.py",
+      "side_effects": "none",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "episode_id": { "type": "string" },
+          "channel": { "type": "string", "enum": ["bilibili", "weixin-channels", "xiaohongshu"] },
+          "audit_log_path": { "type": "string" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+        }
+      },
+      "output_contract": {
+        "fields": ["audit_log_path", "count", "records"]
       }
     }
   ]

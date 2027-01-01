@@ -6,6 +6,7 @@ Exposes:
 - `guard_content`: runs deterministic pre-render/pre-publish safety & hygiene checks.
 - `render_episode`: validates, guards, and runs an episode render via `render_runner.py`.
 - `publish_channel`: validates artifacts/guard and enforces explicit human approval & dry-run checks.
+- `get_publish_readback`: read-only query over the local JSONL publish audit ledger.
 """
 
 from __future__ import annotations
@@ -18,15 +19,16 @@ from typing import Any
 
 from content_guard_adapter import guard_episode_content
 from orchestrator_skeleton import build_episode_plan
-from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request
+from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, read_publish_audit
 from render_runner import RenderRequest, run_render_episode
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "contracts" / "episode.schema.json"
+DEFAULT_AUDIT_LOG = REPO_ROOT / "artifacts" / "publish_audit.jsonl"
 
 SERVER_INFO = {
     "name": "zh-coding-tutorial-agent-factory",
-    "version": "0.1.0",
+    "version": "0.2.0",
 }
 
 SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"]
@@ -168,6 +170,9 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "overwrite": {"type": "boolean", "default": False},
                     "guard_strict": {"type": "boolean", "default": False},
                     "skip_guard": {"type": "boolean", "default": False},
+                    "require_entrypoint": {"type": "boolean", "default": False},
+                    "keep_succeeded": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3},
+                    "keep_failed": {"type": "integer", "minimum": 0, "maximum": 50, "default": 3},
                     "timeout_sec": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 900},
                     "stall_timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 180},
                     "backend": {"type": "string", "enum": ["placeholder", "remotion"], "default": "placeholder"},
@@ -189,10 +194,25 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "channel": {"type": "string", "enum": list(ALLOWED_CHANNELS)},
                     "artifact_path": {"type": "string"},
                     "episode_config_path": {"type": "string"},
+                    "audit_log_path": {"type": "string"},
                     "dry_run": {"type": "boolean", "default": True},
                     "approved": {"type": "boolean", "default": False},
                     "approval_token": {"type": "string"},
                     "guard_strict": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "get_publish_readback",
+            "description": "Read-only query over the local JSONL publish audit ledger.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "episode_id": {"type": "string"},
+                    "channel": {"type": "string", "enum": list(ALLOWED_CHANNELS)},
+                    "audit_log_path": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
                 },
             },
         },
@@ -270,6 +290,9 @@ def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
             "content": [{"type": "text", "text": "Invalid approval_token: expected a string."}],
         }
 
+    audit_raw = arguments.get("audit_log_path")
+    audit_path = Path(audit_raw).resolve() if isinstance(audit_raw, str) and audit_raw.strip() else DEFAULT_AUDIT_LOG
+
     report = evaluate_publish_request(
         episode_id=episode_id,
         channel=channel,
@@ -279,12 +302,40 @@ def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
         approval_token=approval_token,
         episode_config_path_raw=episode_config_path.strip() if isinstance(episode_config_path, str) else None,
         guard_strict=bool(arguments.get("guard_strict", False)),
+        audit_log_path=audit_path,
     )
     is_error = report["status"] in {"validation_failed", "approval_required", "approval_mismatch"}
     return {
         "isError": is_error,
         "structuredContent": report,
         "content": [{"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}],
+    }
+
+
+def _handle_get_publish_readback(arguments: dict[str, Any]) -> dict[str, Any]:
+    episode_id = arguments.get("episode_id")
+    channel = arguments.get("channel")
+    limit = arguments.get("limit", 50)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid limit: expected integer in [1, 500]."}]}
+
+    audit_raw = arguments.get("audit_log_path")
+    audit_path = Path(audit_raw).resolve() if isinstance(audit_raw, str) and audit_raw.strip() else DEFAULT_AUDIT_LOG
+
+    records = read_publish_audit(
+        audit_path,
+        episode_id=episode_id if isinstance(episode_id, str) else None,
+        channel=channel if isinstance(channel, str) else None,
+        limit=limit,
+    )
+    result = {
+        "audit_log_path": str(audit_path),
+        "count": len(records),
+        "records": records,
+    }
+    return {
+        "structuredContent": result,
+        "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
     }
 
 
@@ -401,9 +452,18 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         if isinstance(remotion_concurrency, bool) or not isinstance(remotion_concurrency, int) or not (1 <= remotion_concurrency <= 64):
             return {"isError": True, "content": [{"type": "text", "text": "Invalid remotion_concurrency: expected integer in [1, 64]."}]}
 
+    keep_succeeded = arguments.get("keep_succeeded", 3)
+    if isinstance(keep_succeeded, bool) or not isinstance(keep_succeeded, int) or not (1 <= keep_succeeded <= 50):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid keep_succeeded: expected integer in [1, 50]."}]}
+
+    keep_failed = arguments.get("keep_failed", 3)
+    if isinstance(keep_failed, bool) or not isinstance(keep_failed, int) or not (0 <= keep_failed <= 50):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid keep_failed: expected integer in [0, 50]."}]}
+
     output_root = Path(arguments.get("output_root", "artifacts/renders"))
     dry_run = bool(arguments.get("dry_run", False))
     overwrite = bool(arguments.get("overwrite", False))
+    require_entrypoint = bool(arguments.get("require_entrypoint", False))
 
     req = RenderRequest(
         episode_id=episode_id,
@@ -421,6 +481,9 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         entry_point=entry_point.strip(),
         composition_id=composition_id.strip(),
         remotion_concurrency=remotion_concurrency,
+        keep_succeeded=keep_succeeded,
+        keep_failed=keep_failed,
+        require_entrypoint=require_entrypoint,
     )
     result = run_render_episode(req)
     is_error = result.get("status") in {"timed_out", "failed"}
@@ -478,6 +541,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
     if name == "publish_channel":
         return _handle_publish_channel(arguments)
+
+    if name == "get_publish_readback":
+        return _handle_get_publish_readback(arguments)
 
     return {
         "isError": True,
