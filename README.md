@@ -24,6 +24,7 @@ Topic / Brief
 
 ## Repository Layout
 
+- `agent/mcp_server.py` — Zero-dependency stdio MCP (JSON-RPC 2.0) server exposing `plan_episode` and `validate_episode_schema`.
 - `agent/tools_manifest.json` — Declarative tool definitions (`plan_episode`, `guard_content`, `render_episode`, `publish_channel`) ready for MCP/Function Calling wrapping.
 - `agent/orchestrator_skeleton.py` — Minimal Python CLI/orchestrator demonstrating dry-run planning, guard checks, and deterministic handoff to existing scripts.
 - `contracts/episode.schema.json` — JSON Schema for validating episode specs before rendering.
@@ -31,8 +32,29 @@ Topic / Brief
 
 ## Quick Start
 
+CLI dry-run:
+
 ```bash
 python agent/orchestrator_skeleton.py --topic "Vectorized NumPy rolling returns" --dry-run
+```
+
+Stdio MCP Server (JSON-RPC 2.0, newline-delimited):
+
+```bash
+python agent/mcp_server.py
+```
+
+Example MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "zh-coding-tutorial-factory": {
+      "command": "python",
+      "args": ["agent/mcp_server.py"]
+    }
+  }
+}
 ```
 
 ## License
