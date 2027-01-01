@@ -78,12 +78,32 @@
     },
     {
       "name": "publish_channel",
-      "description": "Dispatch rendered assets to a target social channel behind an explicit approval flag.",
+      "description": "Dry-run validate and enforce explicit human approval gate before dispatching to a social channel.",
+      "entrypoint": "agent/publish_gate.py",
       "upstream_refs": [
         "tools/weixin-channels/web_publisher.py",
         "tools/xiaohongshu/web_publisher.py"
       ],
-      "requires_approval": true
+      "side_effects": "none",
+      "requires_approval": true,
+      "input_schema": {
+        "type": "object",
+        "required": ["episode_id", "channel", "artifact_path"],
+        "additionalProperties": false,
+        "properties": {
+          "episode_id": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$" },
+          "channel": { "type": "string", "enum": ["bilibili", "weixin-channels", "xiaohongshu"] },
+          "artifact_path": { "type": "string" },
+          "episode_config_path": { "type": "string" },
+          "dry_run": { "type": "boolean", "default": true },
+          "approved": { "type": "boolean", "default": false },
+          "approval_token": { "type": "string" },
+          "guard_strict": { "type": "boolean", "default": false }
+        }
+      },
+      "output_contract": {
+        "status": ["dry_run_passed", "validation_failed", "approval_required", "approval_mismatch", "approved_handoff"]
+      }
     }
   ]
 }

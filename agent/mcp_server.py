@@ -5,6 +5,7 @@ Exposes:
 - `validate_episode_schema`: validates an episode JSON payload against `contracts/episode.schema.json`.
 - `guard_content`: runs deterministic pre-render/pre-publish safety & hygiene checks.
 - `render_episode`: validates, guards, and runs an episode render via `render_runner.py`.
+- `publish_channel`: validates artifacts/guard and enforces explicit human approval & dry-run checks.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import Any
 
 from content_guard_adapter import guard_episode_content
 from orchestrator_skeleton import build_episode_plan
+from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request
 from render_runner import RenderRequest, run_render_episode
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -175,6 +177,25 @@ def tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "publish_channel",
+            "description": "Dry-run validate and enforce explicit human approval gate before channel publishing.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["episode_id", "channel", "artifact_path"],
+                "additionalProperties": False,
+                "properties": {
+                    "episode_id": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"},
+                    "channel": {"type": "string", "enum": list(ALLOWED_CHANNELS)},
+                    "artifact_path": {"type": "string"},
+                    "episode_config_path": {"type": "string"},
+                    "dry_run": {"type": "boolean", "default": True},
+                    "approved": {"type": "boolean", "default": False},
+                    "approval_token": {"type": "string"},
+                    "guard_strict": {"type": "boolean", "default": False},
+                },
+            },
+        },
     ]
 
 
@@ -209,6 +230,59 @@ def _handle_guard_content(arguments: dict[str, Any]) -> dict[str, Any]:
     )
     return {
         "isError": not report["passed"],
+        "structuredContent": report,
+        "content": [{"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}],
+    }
+
+
+def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
+    episode_id = arguments.get("episode_id")
+    channel = arguments.get("channel")
+    artifact_path = arguments.get("artifact_path")
+
+    if not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id):
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid arguments: 'episode_id' must match ^[a-z0-9_-]{1,64}$."}],
+        }
+    if not isinstance(channel, str) or channel not in ALLOWED_CHANNELS:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"Invalid channel: expected one of {list(ALLOWED_CHANNELS)}."}],
+        }
+    if not isinstance(artifact_path, str) or not artifact_path.strip():
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid arguments: 'artifact_path' must be a non-empty string."}],
+        }
+
+    episode_config_path = arguments.get("episode_config_path")
+    if episode_config_path is not None and (not isinstance(episode_config_path, str) or not episode_config_path.strip()):
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid episode_config_path: expected a non-empty string."}],
+        }
+
+    approval_token = arguments.get("approval_token")
+    if approval_token is not None and not isinstance(approval_token, str):
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid approval_token: expected a string."}],
+        }
+
+    report = evaluate_publish_request(
+        episode_id=episode_id,
+        channel=channel,
+        artifact_path_raw=artifact_path.strip(),
+        dry_run=bool(arguments.get("dry_run", True)),
+        approved=bool(arguments.get("approved", False)),
+        approval_token=approval_token,
+        episode_config_path_raw=episode_config_path.strip() if isinstance(episode_config_path, str) else None,
+        guard_strict=bool(arguments.get("guard_strict", False)),
+    )
+    is_error = report["status"] in {"validation_failed", "approval_required", "approval_mismatch"}
+    return {
+        "isError": is_error,
         "structuredContent": report,
         "content": [{"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}],
     }
@@ -401,6 +475,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
     if name == "render_episode":
         return _handle_render_episode(arguments)
+
+    if name == "publish_channel":
+        return _handle_publish_channel(arguments)
 
     return {
         "isError": True,

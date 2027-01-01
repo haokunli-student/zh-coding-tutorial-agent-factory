@@ -105,7 +105,13 @@ def test_stdio_initialize_tools_list_and_call_plan_and_validate() -> None:
 
     tools_resp = lines[1]
     tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
-    assert tool_names == {"plan_episode", "validate_episode_schema", "guard_content", "render_episode"}
+    assert tool_names == {
+        "plan_episode",
+        "validate_episode_schema",
+        "guard_content",
+        "render_episode",
+        "publish_channel",
+    }
 
     plan_resp = lines[2]
     plan_payload = plan_resp["result"]["structuredContent"]
@@ -512,3 +518,84 @@ def test_guard_content_tool_and_render_pre_guard() -> None:
         )
         assert bypassed.get("isError") is not True
         assert bypassed["structuredContent"]["status"] == "succeeded"
+
+
+def test_publish_channel_dry_run_and_approval_gate() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        video_path = tmp_path / "video.mp4"
+        video_path.write_bytes(b"FAKE_MP4_BYTES")
+
+        cfg_path = tmp_path / "episode.json"
+        cfg_payload = {
+            "episode_id": "ep-pub-1",
+            "title": "Clean NumPy Tutorial",
+            "language": "zh-CN",
+            "sections": [{"id": "s1", "narration": "Walkthrough"}],
+        }
+        cfg_path.write_text(json.dumps(cfg_payload), encoding="utf-8")
+
+        # 1. Dry-run passes and returns expected_approval_token
+        dry = mcp_server.call_tool(
+            "publish_channel",
+            {
+                "episode_id": "ep-pub-1",
+                "channel": "xiaohongshu",
+                "artifact_path": str(video_path),
+                "episode_config_path": str(cfg_path),
+                "dry_run": True,
+            },
+        )
+        assert dry.get("isError") is not True
+        dry_sc = dry["structuredContent"]
+        assert dry_sc["status"] == "dry_run_passed"
+        token = dry_sc["expected_approval_token"]
+        assert token.startswith("appr_")
+
+        # 2. Live publish without approved=True is blocked
+        unapproved = mcp_server.call_tool(
+            "publish_channel",
+            {
+                "episode_id": "ep-pub-1",
+                "channel": "xiaohongshu",
+                "artifact_path": str(video_path),
+                "episode_config_path": str(cfg_path),
+                "dry_run": False,
+                "approved": False,
+            },
+        )
+        assert unapproved["isError"] is True
+        assert unapproved["structuredContent"]["status"] == "approval_required"
+
+        # 3. Mismatched approval_token is rejected
+        mismatch = mcp_server.call_tool(
+            "publish_channel",
+            {
+                "episode_id": "ep-pub-1",
+                "channel": "xiaohongshu",
+                "artifact_path": str(video_path),
+                "episode_config_path": str(cfg_path),
+                "dry_run": False,
+                "approved": True,
+                "approval_token": "appr_wrong",
+            },
+        )
+        assert mismatch["isError"] is True
+        assert mismatch["structuredContent"]["status"] == "approval_mismatch"
+
+        # 4. Matching approval_token + approved=True returns approved_handoff
+        approved = mcp_server.call_tool(
+            "publish_channel",
+            {
+                "episode_id": "ep-pub-1",
+                "channel": "xiaohongshu",
+                "artifact_path": str(video_path),
+                "episode_config_path": str(cfg_path),
+                "dry_run": False,
+                "approved": True,
+                "approval_token": token,
+            },
+        )
+        assert approved.get("isError") is not True
+        assert approved["structuredContent"]["status"] == "approved_handoff"
+        assert approved["structuredContent"]["handoff"]["mode"] == "manual_or_external_adapter"
