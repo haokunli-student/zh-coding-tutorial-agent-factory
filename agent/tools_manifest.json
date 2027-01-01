@@ -6,7 +6,7 @@
   "tools": [
     {
       "name": "plan_episode",
-      "description": "Generate a structured episode configuration conforming to contracts/episode.schema.json.",
+      "description": "Generate a structured episode configuration matching contracts/episode.schema.json.",
       "input_schema": {
         "type": "object",
         "required": ["topic"],
@@ -25,9 +25,34 @@
     },
     {
       "name": "render_episode",
-      "description": "Render 1080p tutorial video and covers using the Remotion/React factory pipeline.",
+      "description": "Validate episode config and render 1080p tutorial video and artifacts via render_runner.py.",
+      "entrypoint": "agent/render_runner.py",
       "upstream_ref": "episode.config.json + src/ + remotion.config.ts",
-      "side_effects": "filesystem_write"
+      "side_effects": "filesystem_write",
+      "timeout_sec": 900,
+      "stall_timeout_sec": 180,
+      "input_schema": {
+        "type": "object",
+        "required": ["episode_id", "episode_config_path", "factory_root"],
+        "additionalProperties": false,
+        "properties": {
+          "episode_id": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$" },
+          "episode_config_path": { "type": "string" },
+          "factory_root": { "type": "string" },
+          "output_root": { "type": "string", "default": "artifacts/renders" },
+          "aspect_ratio": { "type": "string", "enum": ["16:9", "9:16", "3:4"], "default": "16:9" },
+          "resolution": { "type": "string", "enum": ["720p", "1080p"], "default": "1080p" },
+          "fps": { "type": "integer", "enum": [24, 30, 60], "default": 30 },
+          "dry_run": { "type": "boolean", "default": false },
+          "overwrite": { "type": "boolean", "default": false },
+          "timeout_sec": { "type": "integer", "minimum": 30, "maximum": 3600, "default": 900 },
+          "stall_timeout_sec": { "type": "integer", "minimum": 10, "maximum": 1800, "default": 180 }
+        }
+      },
+      "output_contract": {
+        "status": ["succeeded", "cached", "validation_failed", "timed_out", "failed", "dry_run"],
+        "fields": ["episode_id", "run_id", "idempotency_key", "duration_ms", "exit_code", "artifacts", "metrics", "error"]
+      }
     },
     {
       "name": "publish_channel",

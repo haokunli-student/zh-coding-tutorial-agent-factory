@@ -3,16 +3,19 @@
 Exposes:
 - `plan_episode`: builds a structured episode plan matching `contracts/episode.schema.json`.
 - `validate_episode_schema`: validates an episode JSON payload against `contracts/episode.schema.json`.
+- `render_episode`: validates and runs an episode render via `render_runner.py`.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 from orchestrator_skeleton import build_episode_plan
+from render_runner import RenderRequest, run_render_episode
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "contracts" / "episode.schema.json"
@@ -23,6 +26,7 @@ SERVER_INFO = {
 }
 
 SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"]
+EPISODE_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
 
 
 def load_episode_schema() -> dict[str, Any]:
@@ -125,7 +129,130 @@ def tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "render_episode",
+            "description": "Validate an episode config and render video/artifacts via render_runner.py.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["episode_id", "episode_config_path", "factory_root"],
+                "additionalProperties": False,
+                "properties": {
+                    "episode_id": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"},
+                    "episode_config_path": {"type": "string"},
+                    "factory_root": {"type": "string"},
+                    "output_root": {"type": "string", "default": "artifacts/renders"},
+                    "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "3:4"], "default": "16:9"},
+                    "resolution": {"type": "string", "enum": ["720p", "1080p"], "default": "1080p"},
+                    "fps": {"type": "integer", "enum": [24, 30, 60], "default": 30},
+                    "dry_run": {"type": "boolean", "default": False},
+                    "overwrite": {"type": "boolean", "default": False},
+                    "timeout_sec": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 900},
+                    "stall_timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 180},
+                },
+            },
+        },
     ]
+
+
+def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
+    episode_id = arguments.get("episode_id")
+    if not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id):
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid arguments: 'episode_id' must match ^[a-z0-9_-]{1,64}$."}],
+        }
+
+    config_raw = arguments.get("episode_config_path")
+    factory_raw = arguments.get("factory_root")
+    if not isinstance(config_raw, str) or not config_raw.strip() or not isinstance(factory_raw, str) or not factory_raw.strip():
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "Invalid arguments: 'episode_config_path' and 'factory_root' are required strings."}],
+        }
+
+    config_path = Path(config_raw).resolve()
+    factory_root = Path(factory_raw).resolve()
+    if not config_path.is_file():
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"Episode config file not found: {config_path}"}],
+        }
+    if not factory_root.is_dir():
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"Factory root directory not found: {factory_root}"}],
+        }
+
+    try:
+        episode_payload = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"Failed to read episode config JSON: {exc}"}],
+        }
+
+    schema_errors = validate_episode_payload(episode_payload)
+    if schema_errors:
+        result = {
+            "status": "validation_failed",
+            "episode_id": episode_id,
+            "schema_errors": schema_errors,
+            "error": {
+                "code": "SCHEMA_VALIDATION_FAILED",
+                "message": "; ".join(schema_errors),
+                "recoverable": True,
+            },
+        }
+        return {
+            "isError": True,
+            "structuredContent": result,
+            "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+        }
+
+    aspect_ratio = arguments.get("aspect_ratio", "16:9")
+    if aspect_ratio not in {"16:9", "9:16", "3:4"}:
+        return {"isError": True, "content": [{"type": "text", "text": f"Invalid aspect_ratio: {aspect_ratio}"}]}
+
+    resolution = arguments.get("resolution", "1080p")
+    if resolution not in {"720p", "1080p"}:
+        return {"isError": True, "content": [{"type": "text", "text": f"Invalid resolution: {resolution}"}]}
+
+    fps = arguments.get("fps", 30)
+    if isinstance(fps, bool) or fps not in {24, 30, 60}:
+        return {"isError": True, "content": [{"type": "text", "text": f"Invalid fps: {fps}"}]}
+
+    timeout_sec = arguments.get("timeout_sec", 900)
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not (30 <= timeout_sec <= 3600):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid timeout_sec: expected integer in [30, 3600]."}]}
+
+    stall_timeout_sec = arguments.get("stall_timeout_sec", 180)
+    if isinstance(stall_timeout_sec, bool) or not isinstance(stall_timeout_sec, int) or not (10 <= stall_timeout_sec <= 1800):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid stall_timeout_sec: expected integer in [10, 1800]."}]}
+
+    output_root = Path(arguments.get("output_root", "artifacts/renders"))
+    dry_run = bool(arguments.get("dry_run", False))
+    overwrite = bool(arguments.get("overwrite", False))
+
+    req = RenderRequest(
+        episode_id=episode_id,
+        episode_config_path=config_path,
+        factory_root=factory_root,
+        output_root=output_root,
+        aspect_ratio=aspect_ratio,
+        resolution=resolution,
+        fps=fps,
+        dry_run=dry_run,
+        overwrite=overwrite,
+        timeout_sec=timeout_sec,
+        stall_timeout_sec=stall_timeout_sec,
+    )
+    result = run_render_episode(req)
+    is_error = result.get("status") in {"timed_out", "failed"}
+    return {
+        "isError": is_error,
+        "structuredContent": result,
+        "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+    }
 
 
 def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -166,6 +293,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "structuredContent": result,
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
         }
+
+    if name == "render_episode":
+        return _handle_render_episode(arguments)
 
     return {
         "isError": True,
