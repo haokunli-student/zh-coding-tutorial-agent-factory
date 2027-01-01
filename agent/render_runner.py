@@ -5,6 +5,7 @@ Implements:
 - Atomic staging directory (`*.tmp`) promotion into `<output_root>/<episode_id>/<run_id>/`
 - Cross-platform process-group timeout termination (POSIX session/PGID, Windows CREATE_NEW_PROCESS_GROUP)
 - Bounded `render.log` output and `render_manifest.json` metadata
+- Pluggable render backend (`placeholder` for zero-dep tests, `remotion` for CLI rendering)
 """
 
 from __future__ import annotations
@@ -22,6 +23,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+RESOLUTION_DIMENSIONS: dict[tuple[str, str], tuple[int, int]] = {
+    ("16:9", "1080p"): (1920, 1080),
+    ("16:9", "720p"): (1280, 720),
+    ("9:16", "1080p"): (1080, 1920),
+    ("9:16", "720p"): (720, 1280),
+    ("3:4", "1080p"): (1080, 1440),
+    ("3:4", "720p"): (720, 960),
+}
+
 
 @dataclass(frozen=True)
 class RenderRequest:
@@ -37,6 +47,17 @@ class RenderRequest:
     timeout_sec: int = 900
     stall_timeout_sec: int = 180
     grace_kill_sec: float = 10.0
+    backend: str = "placeholder"
+    entry_point: str = "src/index.ts"
+    composition_id: str = "TutorialEpisode"
+    remotion_concurrency: int | None = None
+
+
+def resolve_dimensions(aspect_ratio: str, resolution: str) -> tuple[int, int]:
+    key = (aspect_ratio, resolution)
+    if key not in RESOLUTION_DIMENSIONS:
+        raise ValueError(f"Unsupported aspect_ratio/resolution combination: {key}")
+    return RESOLUTION_DIMENSIONS[key]
 
 
 def compute_idempotency_key(episode_payload: dict[str, Any], req: RenderRequest) -> str:
@@ -46,6 +67,9 @@ def compute_idempotency_key(episode_payload: dict[str, Any], req: RenderRequest)
         "aspect_ratio": req.aspect_ratio,
         "resolution": req.resolution,
         "fps": req.fps,
+        "backend": req.backend,
+        "entry_point": req.entry_point,
+        "composition_id": req.composition_id,
     }
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
@@ -125,23 +149,75 @@ def _find_cached_run(episode_dir: Path, idempotency_key: str) -> dict[str, Any] 
     }
 
 
-def build_render_command(req: RenderRequest, stage_dir: Path) -> list[str]:
-    """Build the underlying Remotion/factory render command.
+def _resolve_remotion_bin(factory_root: Path) -> list[str]:
+    bin_name = "remotion.cmd" if os.name == "nt" else "remotion"
+    local_bin = factory_root / "node_modules" / ".bin" / bin_name
+    if local_bin.is_file():
+        return [str(local_bin)]
+    npx = shutil.which("npx")
+    if npx:
+        return [npx, "--no-install", "remotion"]
+    raise FileNotFoundError("Neither local node_modules/.bin/remotion nor npx was found.")
 
-    Override or wire to your factory's CLI/Remotion entry point in production.
-    """
-    return [
-        sys.executable,
-        "-c",
-        (
-            "import json, pathlib, sys; "
-            "out = pathlib.Path(sys.argv[1]); "
-            "out.mkdir(parents=True, exist_ok=True); "
-            "(out / 'video.mp4').write_bytes(b'REMOTION_PLACEHOLDER_MP4'); "
-            "print('rendered video.mp4', flush=True)"
-        ),
-        str(stage_dir),
+
+def _build_render_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in ("PATH", "HOME", "USERPROFILE", "TMP", "TEMP", "SystemRoot", "COMSPEC", "LANG", "LC_ALL"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    env["CI"] = "true"
+    env["REMOTION_TELEMETRY"] = "0"
+    return env
+
+
+def build_render_command(
+    req: RenderRequest,
+    stage_dir: Path,
+    props_path: Path | None = None,
+) -> list[str]:
+    """Build the underlying Remotion/factory render command."""
+    if req.backend == "placeholder":
+        return [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, sys; "
+                "out = pathlib.Path(sys.argv[1]); "
+                "out.mkdir(parents=True, exist_ok=True); "
+                "(out / 'video.mp4').write_bytes(b'REMOTION_PLACEHOLDER_MP4'); "
+                "print('rendered video.mp4', flush=True)"
+            ),
+            str(stage_dir),
+        ]
+
+    if req.backend != "remotion":
+        raise ValueError(f"Unsupported render backend: {req.backend}")
+
+    width, height = resolve_dimensions(req.aspect_ratio, req.resolution)
+    output_mp4 = stage_dir / "video.mp4"
+    cmd = [
+        *_resolve_remotion_bin(req.factory_root),
+        "render",
+        req.entry_point,
+        req.composition_id,
+        str(output_mp4),
+        "--fps",
+        str(req.fps),
+        "--width",
+        str(width),
+        "--height",
+        str(height),
+        "--codec",
+        "h264",
+        "--log",
+        "verbose",
     ]
+    if props_path is not None:
+        cmd.extend(["--props", str(props_path)])
+    if req.remotion_concurrency is not None:
+        cmd.extend(["--concurrency", str(req.remotion_concurrency)])
+    return cmd
 
 
 def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str, Any]:
@@ -185,7 +261,54 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
         shutil.rmtree(stage_dir, ignore_errors=True)
     stage_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = build_render_command(req, stage_dir)
+    props_path = stage_dir / "episode.props.json"
+    props_path.write_text(
+        json.dumps(episode_payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    try:
+        cmd = build_render_command(req, stage_dir, props_path=props_path)
+    except (FileNotFoundError, ValueError) as exc:
+        error_obj = {
+            "code": "RENDER_SETUP_ERROR",
+            "message": str(exc),
+            "recoverable": False,
+        }
+        manifest = {
+            "status": "failed",
+            "episode_id": req.episode_id,
+            "run_id": run_id,
+            "idempotency_key": idem_key,
+            "backend": req.backend,
+            "props_path": str(props_path),
+            "exit_code": None,
+            "command": None,
+            "error": error_obj,
+        }
+        (stage_dir / "render_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        failed_dir = episode_dir / f"{run_id}.failed"
+        if failed_dir.exists():
+            shutil.rmtree(failed_dir, ignore_errors=True)
+        stage_dir.rename(failed_dir)
+        return {
+            "status": "failed",
+            "episode_id": req.episode_id,
+            "run_id": run_id,
+            "idempotency_key": idem_key,
+            "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+            "exit_code": None,
+            "artifacts": {
+                "manifest_path": str(failed_dir / "render_manifest.json"),
+                "props_path": str(failed_dir / "episode.props.json"),
+            },
+            "metrics": {},
+            "error": error_obj,
+        }
+
     log_path = stage_dir / "render.log"
 
     if req.dry_run:
@@ -194,6 +317,8 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             "episode_id": req.episode_id,
             "run_id": run_id,
             "idempotency_key": idem_key,
+            "backend": req.backend,
+            "props_path": str(props_path),
             "command": cmd,
             "factory_root": str(req.factory_root.resolve()),
         }
@@ -208,6 +333,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             "exit_code": 0,
             "artifacts": {
                 "manifest_path": str(final_dir / "render_manifest.json"),
+                "props_path": str(final_dir / "episode.props.json"),
             },
             "metrics": {},
             "error": None,
@@ -217,6 +343,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
         "cwd": str(req.factory_root.resolve()),
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
+        "env": _build_render_env(),
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -231,7 +358,8 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
     with log_path.open("wb") as log_fp:
         proc = subprocess.Popen(cmd, **popen_kwargs)
         assert proc.stdout is not None
-        os.set_blocking(proc.stdout.fileno(), False) if hasattr(os, "set_blocking") else None
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(proc.stdout.fileno(), False)
 
         try:
             while True:
@@ -281,6 +409,8 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
         "episode_id": req.episode_id,
         "run_id": run_id,
         "idempotency_key": idem_key,
+        "backend": req.backend,
+        "props_path": str(props_path),
         "exit_code": exit_code,
         "command": cmd,
         "error": error_obj,
@@ -296,6 +426,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
     artifacts: dict[str, str] = {
         "manifest_path": str(target_dir / "render_manifest.json"),
         "log_path": str(target_dir / "render.log"),
+        "props_path": str(target_dir / "episode.props.json"),
     }
     metrics: dict[str, Any] = {}
 
