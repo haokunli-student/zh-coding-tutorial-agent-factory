@@ -148,6 +148,10 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "overwrite": {"type": "boolean", "default": False},
                     "timeout_sec": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 900},
                     "stall_timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 180},
+                    "backend": {"type": "string", "enum": ["placeholder", "remotion"], "default": "placeholder"},
+                    "entry_point": {"type": "string", "default": "src/index.ts"},
+                    "composition_id": {"type": "string", "default": "TutorialEpisode"},
+                    "remotion_concurrency": {"type": "integer", "minimum": 1, "maximum": 64},
                 },
             },
         },
@@ -229,6 +233,23 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
     if isinstance(stall_timeout_sec, bool) or not isinstance(stall_timeout_sec, int) or not (10 <= stall_timeout_sec <= 1800):
         return {"isError": True, "content": [{"type": "text", "text": "Invalid stall_timeout_sec: expected integer in [10, 1800]."}]}
 
+    backend = arguments.get("backend", "placeholder")
+    if not isinstance(backend, str) or backend not in {"placeholder", "remotion"}:
+        return {"isError": True, "content": [{"type": "text", "text": f"Invalid backend: {backend}"}]}
+
+    entry_point = arguments.get("entry_point", "src/index.ts")
+    if not isinstance(entry_point, str) or not entry_point.strip():
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid entry_point: expected a non-empty string."}]}
+
+    composition_id = arguments.get("composition_id", "TutorialEpisode")
+    if not isinstance(composition_id, str) or not composition_id.strip():
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid composition_id: expected a non-empty string."}]}
+
+    remotion_concurrency = arguments.get("remotion_concurrency")
+    if remotion_concurrency is not None:
+        if isinstance(remotion_concurrency, bool) or not isinstance(remotion_concurrency, int) or not (1 <= remotion_concurrency <= 64):
+            return {"isError": True, "content": [{"type": "text", "text": "Invalid remotion_concurrency: expected integer in [1, 64]."}]}
+
     output_root = Path(arguments.get("output_root", "artifacts/renders"))
     dry_run = bool(arguments.get("dry_run", False))
     overwrite = bool(arguments.get("overwrite", False))
@@ -245,6 +266,10 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         overwrite=overwrite,
         timeout_sec=timeout_sec,
         stall_timeout_sec=stall_timeout_sec,
+        backend=backend,
+        entry_point=entry_point.strip(),
+        composition_id=composition_id.strip(),
+        remotion_concurrency=remotion_concurrency,
     )
     result = run_render_episode(req)
     is_error = result.get("status") in {"timed_out", "failed"}

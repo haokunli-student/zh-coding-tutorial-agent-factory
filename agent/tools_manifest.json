@@ -46,7 +46,11 @@
           "dry_run": { "type": "boolean", "default": false },
           "overwrite": { "type": "boolean", "default": false },
           "timeout_sec": { "type": "integer", "minimum": 30, "maximum": 3600, "default": 900 },
-          "stall_timeout_sec": { "type": "integer", "minimum": 10, "maximum": 1800, "default": 180 }
+          "stall_timeout_sec": { "type": "integer", "minimum": 10, "maximum": 1800, "default": 180 },
+          "backend": { "type": "string", "enum": ["placeholder", "remotion"], "default": "placeholder" },
+          "entry_point": { "type": "string", "default": "src/index.ts" },
+          "composition_id": { "type": "string", "default": "TutorialEpisode" },
+          "remotion_concurrency": { "type": "integer", "minimum": 1, "maximum": 64 }
         }
       },
       "output_contract": {
