@@ -120,6 +120,7 @@ def test_stdio_initialize_tools_list_and_call_plan_and_validate() -> None:
     assert plan_payload["valid"] is True
     assert plan_payload["schema_errors"] == []
     assert plan_payload["episode"]["title"] == "NumPy 向量化滚动收益"
+    assert mcp_server.EPISODE_ID_PATTERN.match(plan_payload["episode"]["episode_id"])
 
     validate_resp = lines[3]
     assert validate_resp["result"]["structuredContent"] == {"valid": True, "errors": []}

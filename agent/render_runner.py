@@ -327,7 +327,7 @@ def _collect_artifacts_and_metrics(run_dir: Path, props_path: Path, *, include_v
 
 def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str, Any]:
     started_monotonic = time.monotonic()
-    started_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    started_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_id = f"{started_at}-{os.urandom(2).hex()}"
 
     base_cwd = (cwd or Path.cwd()).resolve()

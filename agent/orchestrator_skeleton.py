@@ -6,15 +6,29 @@ Supports single-topic and batch planning with deterministic JSON handoff output.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 
+def _make_episode_id(topic: str) -> str:
+    clean = topic.strip()
+    ascii_slug = re.sub(r"[^a-z0-9]+", "-", clean.lower()).strip("-")
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:6]
+    if ascii_slug:
+        prefix = f"ep-{ascii_slug[:36].rstrip('-')}"
+        # Append short hash if topic contains non-ASCII characters so distinct Chinese topics never collide
+        if any(ord(ch) > 127 for ch in clean):
+            return f"{prefix}-{digest}"
+        return prefix
+    return f"ep-{digest}"
+
+
 def build_episode_plan(topic: str, aspect_ratio: str = "16:9") -> dict[str, Any]:
-    slug = "-".join(topic.lower().strip().split()) or "episode"
     return {
-        "episode_id": f"ep-{slug[:40]}",
+        "episode_id": _make_episode_id(topic),
         "title": topic.strip(),
         "language": "zh-CN",
         "aspect_ratio": aspect_ratio,
