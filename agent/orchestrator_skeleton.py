@@ -1,7 +1,6 @@
 """Minimal orchestrator skeleton for zh-coding-tutorial-agent-factory.
 
-Produces a deterministic JSON plan & execution handoff without invoking
-browser publishers unless explicitly approved.
+Supports single-topic and batch planning with deterministic JSON handoff output.
 """
 
 from __future__ import annotations
@@ -28,25 +27,59 @@ def build_episode_plan(topic: str, aspect_ratio: str = "16:9") -> dict[str, Any]
     }
 
 
+def build_batch_plan(topics: list[str], aspect_ratio: str = "16:9") -> dict[str, Any]:
+    """Build plans for multiple topics and summarize total estimated duration."""
+    episodes: list[dict[str, Any]] = []
+    total_duration_sec = 0
+    for topic in topics:
+        clean = topic.strip()
+        if not clean:
+            continue
+        plan = build_episode_plan(clean, aspect_ratio=aspect_ratio)
+        est_sec = sum(int(s.get("duration_sec", 0)) for s in plan.get("sections", []))
+        total_duration_sec += est_sec
+        episodes.append(plan)
+
+    return {
+        "count": len(episodes),
+        "aspect_ratio": aspect_ratio,
+        "total_estimated_duration_sec": total_duration_sec,
+        "episodes": episodes,
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Plan a coding tutorial episode for Agent execution.")
-    parser.add_argument("--topic", required=True, help="Tutorial topic")
+    parser = argparse.ArgumentParser(description="Plan one or more coding tutorial episodes for Agent execution.")
+    parser.add_argument("--topic", help="Single tutorial topic")
+    parser.add_argument("--topics-file", type=Path, help="Optional newline-delimited topics file for batch planning")
     parser.add_argument("--aspect-ratio", default="16:9", choices=["16:9", "9:16", "3:4"])
     parser.add_argument("--out", type=Path, default=None, help="Optional JSON output path")
     parser.add_argument("--dry-run", action="store_true", help="Print plan without triggering external tools")
     args = parser.parse_args()
 
-    plan = build_episode_plan(args.topic, args.aspect_ratio)
-    payload = {
-        "mode": "dry-run" if args.dry_run else "handoff",
-        "requires_human_approval_for_publish": True,
-        "episode": plan,
-        "next_steps": [
-            "Validate episode against contracts/episode.schema.json",
-            "Run content_guard.py from zh-coding-tutorial-factory",
-            "Render via Remotion pipeline",
-        ],
-    }
+    mode = "dry-run" if args.dry_run else "handoff"
+    if args.topics_file:
+        topics = [line.strip() for line in args.topics_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        payload: dict[str, Any] = {
+            "mode": mode,
+            "requires_human_approval_for_publish": True,
+            "batch": build_batch_plan(topics, args.aspect_ratio),
+        }
+    elif args.topic:
+        plan = build_episode_plan(args.topic, args.aspect_ratio)
+        payload = {
+            "mode": mode,
+            "requires_human_approval_for_publish": True,
+            "episode": plan,
+            "next_steps": [
+                "Validate episode against contracts/episode.schema.json",
+                "Run guard_content / content_guard.py",
+                "Render via render_episode (placeholder or remotion)",
+                "Dry-run publish_channel and verify approval_token before handoff",
+            ],
+        }
+    else:
+        parser.error("Either --topic or --topics-file is required.")
 
     rendered = json.dumps(payload, ensure_ascii=False, indent=2)
     if args.out:
