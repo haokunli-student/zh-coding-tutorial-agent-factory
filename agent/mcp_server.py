@@ -31,9 +31,21 @@ try:
 except ImportError:  # direct script execution (python agent/mcp_server.py)
     from orchestrator_skeleton import build_episode_plan
 try:
-    from .publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, is_valid_episode_id, read_publish_audit
+    from .publish_gate import (
+        ALLOWED_CHANNELS,
+        MAX_EPISODE_CONFIG_BYTES,
+        evaluate_publish_request,
+        is_valid_episode_id,
+        read_publish_audit,
+    )
 except ImportError:  # direct script execution (python agent/mcp_server.py)
-    from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, is_valid_episode_id, read_publish_audit
+    from publish_gate import (
+        ALLOWED_CHANNELS,
+        MAX_EPISODE_CONFIG_BYTES,
+        evaluate_publish_request,
+        is_valid_episode_id,
+        read_publish_audit,
+    )
 try:
     from .props_adapter import validate_factory_entrypoint
 except ImportError:  # direct script execution (python agent/mcp_server.py)
@@ -532,6 +544,16 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         }
 
     try:
+        config_size = config_path.stat().st_size
+    except OSError as exc:
+        return _err(f"Failed to stat episode config: {exc}")
+    if config_size > MAX_EPISODE_CONFIG_BYTES:
+        # Same cap publish enforces; without it a huge config (e.g. a giant
+        # unknown field) is loaded whole and duplicated into props/manifest.
+        return _err(
+            f"Episode config too large: {config_size} bytes "
+            f"(limit {MAX_EPISODE_CONFIG_BYTES}).")
+    try:
         episode_payload = json.loads(config_path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         return {
@@ -666,7 +688,23 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         keep_dry_run=keep_dry_run,
         require_entrypoint=require_entrypoint,
     )
-    result = run_render_episode(req)
+    try:
+        result = run_render_episode(req)
+    except (OSError, ValueError) as exc:
+        # Filesystem setup failures (output_root under a file, permission
+        # denied, episode_dir symlink) must surface as a structured tool
+        # error, not an exception escaping call_tool.
+        result = {
+            "status": "failed",
+            "episode_id": episode_id,
+            "error": {"code": "RENDER_SETUP_ERROR", "message": str(exc),
+                      "recoverable": True},
+        }
+        return {
+            "isError": True,
+            "structuredContent": result,
+            "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+        }
     config_aspect = episode_payload.get("aspect_ratio") if isinstance(episode_payload, dict) else None
     if config_aspect and config_aspect != aspect_ratio:
         result["warnings"] = [
@@ -839,7 +877,9 @@ def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
                                    "message": f"Invalid Request: line exceeds {MAX_LINE_BYTES} bytes"}}):
                 return
             continue
-        raw = line.strip()
+        # Some Windows MCP clients prefix the first line with a UTF-8 BOM;
+        # strip it instead of answering a parse error for a valid request.
+        raw = line.strip().lstrip("\ufeff")
         if not raw:
             continue
         try:

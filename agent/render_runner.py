@@ -511,6 +511,25 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
         raise ValueError(f"episode_dir is a symlink, refusing to write through it: {episode_dir}")
 
     try:
+        config_size = req.episode_config_path.stat().st_size
+    except OSError:
+        config_size = 0  # read below produces the structured failure
+    if config_size > _MAX_FINGERPRINT_BYTES:
+        return {
+            "status": "failed",
+            "episode_id": req.episode_id,
+            "run_id": run_id,
+            "idempotency_key": None,
+            "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+            "exit_code": None,
+            "artifacts": {},
+            "metrics": {},
+            "error": {"code": "EPISODE_CONFIG_TOO_LARGE",
+                      "message": f"Episode config too large: {config_size} bytes "
+                                 f"(limit {_MAX_FINGERPRINT_BYTES})",
+                      "recoverable": True},
+        }
+    try:
         episode_payload = json.loads(req.episode_config_path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         return {
