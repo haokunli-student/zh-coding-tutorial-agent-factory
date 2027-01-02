@@ -54,7 +54,10 @@ def build_factory_input_props(
             "fps": fps,
             "estimatedDurationSec": total_duration_sec,
         },
-        "publishTargets": list(episode.get("publish_targets") or []),
+        "publishTargets": (
+            [t for t in episode["publish_targets"] if isinstance(t, str)]
+            if isinstance(episode.get("publish_targets"), list) else []
+        ),
         "sections": sections,
         "sourceEpisode": episode,
     }

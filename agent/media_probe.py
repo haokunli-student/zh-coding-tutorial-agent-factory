@@ -24,7 +24,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from placeholder_media import PLACEHOLDER_MARKER
+try:
+    from .placeholder_media import PLACEHOLDER_MARKER
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from placeholder_media import PLACEHOLDER_MARKER
 
 MIN_ARTIFACT_BYTES = 10 * 1024
 MIN_DURATION_SEC = 1.0

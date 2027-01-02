@@ -36,8 +36,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from content_guard_adapter import guard_episode_content
-from media_probe import probe_media
+try:
+    from .content_guard_adapter import guard_episode_content
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from content_guard_adapter import guard_episode_content
+try:
+    from .media_probe import probe_media
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from media_probe import probe_media
 
 ALLOWED_CHANNELS: tuple[str, ...] = ("bilibili", "weixin-channels", "xiaohongshu")
 EPISODE_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
@@ -339,9 +345,9 @@ def _evaluate_publish_request(
 
     errors: list[str] = []
     warnings: list[str] = []
-    if not EPISODE_ID_PATTERN.match(episode_id):
+    if not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id):
         errors.append("episode_id must match ^[a-z0-9_-]{1,64}$")
-    if channel not in ALLOWED_CHANNELS:
+    if not isinstance(channel, str) or channel not in ALLOWED_CHANNELS:
         errors.append(f"channel must be one of {list(ALLOWED_CHANNELS)}")
 
     artifact_path = Path(artifact_path_raw).resolve()

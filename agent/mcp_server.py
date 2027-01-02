@@ -18,11 +18,26 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from content_guard_adapter import guard_episode_content
-from orchestrator_skeleton import build_episode_plan
-from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, read_publish_audit
-from props_adapter import validate_factory_entrypoint
-from render_runner import RenderRequest, run_render_episode
+try:
+    from .content_guard_adapter import guard_episode_content
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from content_guard_adapter import guard_episode_content
+try:
+    from .orchestrator_skeleton import build_episode_plan
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from orchestrator_skeleton import build_episode_plan
+try:
+    from .publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, read_publish_audit
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, read_publish_audit
+try:
+    from .props_adapter import validate_factory_entrypoint
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from props_adapter import validate_factory_entrypoint
+try:
+    from .render_runner import RenderRequest, run_render_episode
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from render_runner import RenderRequest, run_render_episode
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "contracts" / "episode.schema.json"
@@ -164,6 +179,7 @@ def tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "required": ["topic"],
+                "additionalProperties": False,
                 "properties": {
                     "topic": {"type": "string", "description": "Tutorial topic"},
                     "aspect_ratio": {
@@ -180,6 +196,7 @@ def tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "required": ["episode"],
+                "additionalProperties": False,
                 "properties": {
                     "episode": schema,
                 },

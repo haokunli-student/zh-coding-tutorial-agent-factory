@@ -29,7 +29,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from props_adapter import build_factory_input_props, validate_factory_entrypoint
+try:
+    from .props_adapter import build_factory_input_props, validate_factory_entrypoint
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from props_adapter import build_factory_input_props, validate_factory_entrypoint
 
 RESOLUTION_DIMENSIONS: dict[tuple[str, str], tuple[int, int]] = {
     ("16:9", "1080p"): (1920, 1080),

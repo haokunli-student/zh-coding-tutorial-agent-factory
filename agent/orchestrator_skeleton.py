@@ -69,10 +69,17 @@ def build_batch_plan(topics: list[str], aspect_ratio: str = "16:9") -> dict[str,
         total_duration_sec += est_sec
         episodes.append(plan)
 
+    seen: set[str] = set()
+    duplicate_ids: list[str] = []
+    for ep in episodes:
+        if ep["episode_id"] in seen and ep["episode_id"] not in duplicate_ids:
+            duplicate_ids.append(ep["episode_id"])
+        seen.add(ep["episode_id"])
     return {
         "count": len(episodes),
         "aspect_ratio": aspect_ratio,
         "total_estimated_duration_sec": total_duration_sec,
+        "duplicate_episode_ids": duplicate_ids,
         "episodes": episodes,
     }
 

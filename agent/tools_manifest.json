@@ -29,6 +29,30 @@
       "output_contract": "JSON object matching contracts/episode.schema.json"
     },
     {
+      "name": "validate_episode_schema",
+      "description": "Validate an episode JSON payload against contracts/episode.schema.json.",
+      "entrypoint": "agent/mcp_server.py",
+      "side_effects": "none",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "episode"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "episode": {
+            "type": "object"
+          }
+        }
+      },
+      "output_contract": {
+        "fields": [
+          "valid",
+          "errors"
+        ]
+      }
+    },
+    {
       "name": "guard_content",
       "description": "Run deterministic safety, secret, and copy hygiene checks before rendering or publishing.",
       "entrypoint": "agent/content_guard_adapter.py",
