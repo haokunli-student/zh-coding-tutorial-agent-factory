@@ -229,6 +229,26 @@ def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
 _RUN_DIR_RE = re.compile(r"^\d{8}T\d{12}Z-[0-9a-f]{4}(\.failed|\.dryrun)?$")
 
 
+_STAGE_DIR_RE = re.compile(r"^\.\d{8}T\d{12}Z-[0-9a-f]{4}\.tmp$")
+_LATEST_TMP_RE = re.compile(r"^\.latest\.\d{8}T\d{12}Z-[0-9a-f]{4}\.tmp$")
+
+
+def _sweep_stale_stage_dirs(episode_dir: Path) -> None:
+    """Remove crash/interrupt residue. Caller must hold the episode lock,
+    so no live render can own a stage dir; pattern-matching only, foreign
+    entries and symlinks are left untouched."""
+    entries: list[Path] = []
+    with contextlib.suppress(OSError):
+        entries = list(episode_dir.iterdir())
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        if _STAGE_DIR_RE.match(entry.name) and entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+        elif _LATEST_TMP_RE.match(entry.name) and entry.is_file():
+            with contextlib.suppress(OSError):
+                entry.unlink()
+
 def _classify_run_dir(entry: Path) -> str | None:
     """succeeded / failed / dry_run for real run dirs; None = not ours, never prune."""
     if entry.is_symlink() or not entry.is_dir():
@@ -508,7 +528,18 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
     episode_dir = output_root / req.episode_id
     if episode_dir.is_symlink():
         raise ValueError(f"episode_dir is a symlink, refusing to write through it: {episode_dir}")
-    episode_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        episode_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {
+            "status": "failed", "episode_id": req.episode_id, "run_id": run_id,
+            "idempotency_key": None,
+            "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+            "exit_code": None, "artifacts": {}, "metrics": {},
+            "error": {"code": "RENDER_SETUP_ERROR",
+                      "message": f"Cannot create episode dir {episode_dir}: {exc}",
+                      "recoverable": True},
+        }
     if episode_dir.is_symlink():  # raced creation
         raise ValueError(f"episode_dir is a symlink, refusing to write through it: {episode_dir}")
 
@@ -552,6 +583,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
     try:
         lock_ctx = _episode_lock(episode_dir, req.lock_timeout_sec)
         with lock_ctx:
+            _sweep_stale_stage_dirs(episode_dir)
             if not req.overwrite and not req.dry_run:
                 cached = _find_cached_run(episode_dir, idem_key)
                 if cached is not None:
@@ -614,7 +646,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                     "run_id": run_id,
                     "idempotency_key": idem_key,
                     "backend": req.backend,
-                    "props_path": str(props_path),
+                    "props_path": str(episode_dir / f"{run_id}.failed" / "episode.props.json"),
                     "exit_code": None,
                     "command": None,
                     "error": error_obj,
@@ -652,7 +684,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                     "run_id": run_id,
                     "idempotency_key": idem_key,
                     "backend": req.backend,
-                    "props_path": str(props_path),
+                    "props_path": str(episode_dir / f"{run_id}.dryrun" / "episode.props.json"),
                     "command": cmd,
                     "factory_root": str(req.factory_root.resolve()),
                 }
@@ -760,7 +792,15 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                             exit_code = proc.wait()
 
             video_stage_path = stage_dir / "video.mp4"
-            artifact_symlink = video_stage_path.is_symlink() or (stage_dir / "cover.png").is_symlink()
+            def _linked(path: Path) -> bool:
+                if path.is_symlink():
+                    return True
+                with contextlib.suppress(OSError):
+                    # Hard link: same inode as a file outside the run dir;
+                    # it can be mutated after probing, like a symlink target.
+                    return path.is_file() and path.stat().st_nlink > 1
+                return False
+            artifact_symlink = _linked(video_stage_path) or _linked(stage_dir / "cover.png")
             render_ok = (
                 (not timed_out) and (not stalled) and (exit_code == 0)
                 and not artifact_symlink
@@ -785,13 +825,14 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                     "recoverable": True,
                 }
 
+            target_dir = final_dir if render_ok else (episode_dir / f"{run_id}.failed")
             manifest = {
                 "status": status,
                 "episode_id": req.episode_id,
                 "run_id": run_id,
                 "idempotency_key": idem_key,
                 "backend": req.backend,
-                "props_path": str(props_path),
+                "props_path": str(target_dir / "episode.props.json"),
                 "exit_code": exit_code,
                 "command": cmd,
                 "video_bytes": video_stage_path.stat().st_size if render_ok else None,
@@ -800,7 +841,6 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             }
             (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-            target_dir = final_dir if render_ok else (episode_dir / f"{run_id}.failed")
             _clear_rename_target(target_dir)
             stage_dir.rename(target_dir)
 
@@ -828,6 +868,18 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                 "pruned_runs": pruned,
                 "error": error_obj,
             }
+    except OSError as exc:
+        # Disk full / read-only fs / permission errors mid-render: structured
+        # failure (stage residue is swept by the next run under the lock),
+        # not an exception escaping the tool. KeyboardInterrupt still raises.
+        return {
+            "status": "failed", "episode_id": req.episode_id, "run_id": run_id,
+            "idempotency_key": idem_key,
+            "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+            "exit_code": None, "artifacts": {}, "metrics": {},
+            "error": {"code": "RENDER_FS_ERROR", "message": str(exc),
+                      "recoverable": True},
+        }
     except RenderLockError as exc:
         error_obj = {"code": "RENDER_LOCK_TIMEOUT", "message": str(exc), "recoverable": True}
         return {
