@@ -645,6 +645,12 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         require_entrypoint=require_entrypoint,
     )
     result = run_render_episode(req)
+    config_aspect = episode_payload.get("aspect_ratio") if isinstance(episode_payload, dict) else None
+    if config_aspect and config_aspect != aspect_ratio:
+        result["warnings"] = [
+            f"episode_config aspect_ratio {config_aspect} differs from render "
+            f"aspect_ratio {aspect_ratio}; the render parameter wins"
+        ]
     is_error = result.get("status") in {"timed_out", "failed"}
     return {
         "isError": is_error,

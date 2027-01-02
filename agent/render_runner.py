@@ -477,7 +477,7 @@ def _collect_artifacts_and_metrics(run_dir: Path, props_path: Path, *, include_v
         metrics["video_sha256"] = _sha256_file(video_path)
 
     cover_path = run_dir / "cover.png"
-    if cover_path.is_file() and cover_path.stat().st_size > 0:
+    if cover_path.is_file() and not cover_path.is_symlink() and cover_path.stat().st_size > 0:
         artifacts["cover_path"] = str(cover_path)
         metrics["cover_bytes"] = cover_path.stat().st_size
         metrics["cover_sha256"] = _sha256_file(cover_path)
@@ -734,14 +734,28 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                             exit_code = proc.wait()
 
             video_stage_path = stage_dir / "video.mp4"
-            render_ok = (not timed_out) and (not stalled) and (exit_code == 0) and video_stage_path.exists() and video_stage_path.stat().st_size > 0
+            artifact_symlink = video_stage_path.is_symlink() or (stage_dir / "cover.png").is_symlink()
+            render_ok = (
+                (not timed_out) and (not stalled) and (exit_code == 0)
+                and not artifact_symlink
+                and video_stage_path.is_file() and video_stage_path.stat().st_size > 0
+            )
 
             status = "succeeded" if render_ok else ("timed_out" if (timed_out or stalled) else "failed")
             error_obj = None
             if not render_ok:
                 error_obj = {
-                    "code": "RENDER_STALLED" if stalled else ("RENDER_TIMEOUT" if timed_out else "RENDER_FAILED"),
-                    "message": f"Render exited with code={exit_code}, timed_out={timed_out}, stalled={stalled}",
+                    "code": (
+                        "RENDER_ARTIFACT_SYMLINK" if artifact_symlink
+                        else "RENDER_STALLED" if stalled
+                        else "RENDER_TIMEOUT" if timed_out
+                        else "RENDER_FAILED"
+                    ),
+                    "message": (
+                        "Render produced a symlinked artifact; refusing to publish through it"
+                        if artifact_symlink
+                        else f"Render exited with code={exit_code}, timed_out={timed_out}, stalled={stalled}"
+                    ),
                     "recoverable": True,
                 }
 

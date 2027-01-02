@@ -92,44 +92,53 @@ def _parse_tkhd(payload: bytes) -> tuple[int, int] | None:
     return width, height
 
 
+_CONTAINER_BOXES = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf"}
+
+
 def _walk_moov(f, moov_start: int, moov_size: int) -> dict[str, Any]:
-    """Extract mvhd duration / tkhd dimensions from inside moov (bounded)."""
-    info: dict[str, Any] = {}
-    end = moov_start + moov_size
-    f.seek(moov_start + 8)
-    while f.tell() + 8 <= end:
-        box_start = f.tell()
-        try:
-            parsed = _read_box_header(f, end)
-        except ValueError:
-            break
-        if parsed is None:
-            break
-        box_size, box_type, header_size = parsed
-        if box_type == b"mvhd":
-            payload = f.read(min(box_size - header_size, 120))
-            duration = _parse_mvhd(payload)
-            if duration is not None:
-                info["duration_sec"] = duration
-        elif box_type == b"trak":
-            trak_end = box_start + box_size
-            f.seek(box_start + header_size)
-            while f.tell() + 8 <= trak_end:
-                inner_start = f.tell()
-                try:
-                    inner = _read_box_header(f, trak_end)
-                except ValueError:
-                    break
-                if inner is None:
-                    break
-                inner_size, inner_type, inner_header = inner
-                if inner_type == b"tkhd":
-                    payload = f.read(min(inner_size - inner_header, 200))
-                    dims = _parse_tkhd(payload)
-                    if dims and "width" not in info:
-                        info["width"], info["height"] = dims
-                f.seek(inner_start + inner_size)
-        f.seek(box_start + box_size)
+    """Extract mvhd duration, tkhd dimensions, track handler types (vide/soun)
+    and stsd codec fourccs from inside moov (bounded recursive walk)."""
+    info: dict[str, Any] = {"track_types": [], "codecs": []}
+
+    def walk(start: int, end: int, depth: int) -> None:
+        if depth > 6:
+            return
+        f.seek(start)
+        while f.tell() + 8 <= end:
+            box_start = f.tell()
+            try:
+                parsed = _read_box_header(f, end)
+            except ValueError:
+                return
+            if parsed is None:
+                return
+            box_size, box_type, header_size = parsed
+            payload_start = box_start + header_size
+            if box_type in _CONTAINER_BOXES:
+                walk(payload_start, box_start + box_size, depth + 1)
+            elif box_type == b"mvhd":
+                f.seek(payload_start)
+                duration = _parse_mvhd(f.read(min(box_size - header_size, 120)))
+                if duration is not None:
+                    info["duration_sec"] = duration
+            elif box_type == b"tkhd":
+                f.seek(payload_start)
+                dims = _parse_tkhd(f.read(min(box_size - header_size, 200)))
+                if dims and "width" not in info:
+                    info["width"], info["height"] = dims
+            elif box_type == b"hdlr":
+                f.seek(payload_start + 8)  # version/flags + pre_defined
+                handler = f.read(4)
+                if len(handler) == 4:
+                    info["track_types"].append(handler.decode("latin1"))
+            elif box_type == b"stsd":
+                f.seek(payload_start + 8)  # version/flags + entry_count
+                entry = f.read(8)
+                if len(entry) == 8:
+                    info["codecs"].append(entry[4:8].decode("latin1"))
+            f.seek(box_start + box_size)
+
+    walk(moov_start + 8, moov_start + moov_size, 0)
     return info
 
 
@@ -180,8 +189,19 @@ def probe_mp4_container(path: Path) -> dict[str, Any]:
         if "mdat" not in boxes and "moof" not in boxes:
             errors.append("MP4 container has no mdat/moof box (no media data)")
     duration = moov_info.get("duration_sec")
-    if duration is not None and duration < MIN_DURATION_SEC:
-        errors.append(f"container duration {duration:.2f}s is below {MIN_DURATION_SEC:.0f}s minimum")
+    if "moov" in boxes:
+        # A real MP4 declares tracks; an empty/crafted moov must not pass,
+        # especially in degraded (no-ffprobe) mode.
+        if "vide" not in moov_info.get("track_types", []):
+            errors.append("MP4 moov declares no video track (hdlr 'vide' missing)")
+        if duration is None:
+            errors.append("MP4 mvhd duration missing or unparseable")
+        elif duration == 0 and "moof" in boxes:
+            warnings.append("fragmented MP4: mvhd duration is 0; duration taken from ffprobe")
+        elif duration < MIN_DURATION_SEC:
+            errors.append(f"container duration {duration:.2f}s is below {MIN_DURATION_SEC:.0f}s minimum")
+        if not moov_info.get("width") or not moov_info.get("height"):
+            errors.append("MP4 tkhd dimensions missing or zero")
     if placeholder:
         warnings.append("artifact carries placeholder-render metadata; it is not real episode content")
 
@@ -191,6 +211,8 @@ def probe_mp4_container(path: Path) -> dict[str, Any]:
         "duration_sec": duration,
         "width": moov_info.get("width"),
         "height": moov_info.get("height"),
+        "track_types": moov_info.get("track_types", []),
+        "codecs": moov_info.get("codecs", []),
         "placeholder_detected": placeholder,
         "errors": errors,
         "warnings": warnings,
@@ -233,6 +255,15 @@ def _probe_with_ffprobe(path: Path, ffprobe_bin: str) -> dict[str, Any]:
     else:
         v = video[0]
         info["video_codec"] = v.get("codec_name")
+        if v.get("codec_name") not in ("h264", "hevc", "av1", "mpeg4"):
+            errors.append(
+                f"video codec {v.get('codec_name')!r} is not accepted by target channels "
+                "(expected h264; re-render with --codec h264)"
+            )
+        elif v.get("codec_name") in ("hevc", "av1"):
+            warnings.append(
+                f"video codec {v.get('codec_name')} may not be accepted by all channels; h264 is safest"
+            )
         info["width"] = v.get("width")
         info["height"] = v.get("height")
         if not v.get("width") or not v.get("height"):
@@ -243,6 +274,10 @@ def _probe_with_ffprobe(path: Path, ffprobe_bin: str) -> dict[str, Any]:
             )
     if not audio:
         warnings.append("no audio stream (tutorial narration would be silent)")
+    else:
+        info["audio_codec"] = audio[0].get("codec_name")
+        if audio[0].get("codec_name") not in ("aac", "mp3"):
+            warnings.append(f"audio codec {audio[0].get('codec_name')!r} may not be accepted by all channels")
 
     duration_raw = (data.get("format") or {}).get("duration")
     try:

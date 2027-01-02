@@ -29,7 +29,23 @@ DEFAULT_BANNED_TERMS: tuple[str, ...] = (
     "内幕消息",
     "刷量",
     "代刷",
+    "保證暴富",
+    "穩賺不賠",
+    "內幕消息",
 )
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_NON_WORD_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]")
+
+
+def _normalize_for_scan(text: str) -> str:
+    """Strip zero-width/format chars that evade pattern matching."""
+    return _ZERO_WIDTH_RE.sub("", text)
+
+
+def _squash_for_banned(text: str) -> str:
+    """Remove whitespace/punctuation so 稳。赚。不。赔 still matches 稳赚不赔."""
+    return _NON_WORD_RE.sub("", _normalize_for_scan(text))
 
 ABSOLUTE_PROMISE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"100%\s*(?:有效|盈利|通过|中标)"),
@@ -125,7 +141,8 @@ def guard_episode_content(
     max_title_len = max(1, min(int(max_title_len), 100_000))
     max_narration_chars = max(1, min(int(max_narration_chars), 1_000_000))
 
-    for field, text in _collect_text_fields(episode):
+    for field, raw_text in _collect_text_fields(episode):
+        text = _normalize_for_scan(raw_text)
         if field.endswith(".narration"):
             total_narration_chars += len(text)
             if len(text) > max_narration_chars:
@@ -147,9 +164,9 @@ def guard_episode_content(
                     }
                 )
 
-        squashed = re.sub(r"\s+", "", text)
+        squashed = _squash_for_banned(text)
         for term in terms:
-            if term in text or re.sub(r"\s+", "", term) in squashed:
+            if term in text or _squash_for_banned(term) in squashed:
                 violations.append(
                     {
                         "code": "BANNED_TERM",
