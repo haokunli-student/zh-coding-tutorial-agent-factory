@@ -228,6 +228,40 @@ def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
 
 _RUN_DIR_RE = re.compile(r"^\d{8}T\d{12}Z-[0-9a-f]{4}(\.failed|\.dryrun)?$")
 
+# Mirror of publish_gate.WINDOWS_RESERVED_IDS (kept local to avoid importing
+# the publish gate into the render path; a regression test asserts equality).
+_WINDOWS_RESERVED_IDS = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(10)}
+    | {f"lpt{i}" for i in range(10)}
+)
+
+_MAX_POINTER_JSON_BYTES = 1024 * 1024
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    """Read a small JSON-object pointer/manifest file, or None.
+
+    Corrupt state must never brick rendering: a latest.json/manifest that
+    contains a list/string/number, or an unbounded hand-placed file, is
+    treated as absent instead of raising AttributeError / loading whole.
+    """
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        if path.stat().st_size > _MAX_POINTER_JSON_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _latest_run_id(episode_dir: Path) -> str | None:
+    pointer = _read_json_dict(episode_dir / "latest.json")
+    run_id = pointer.get("run_id") if pointer else None
+    return run_id if isinstance(run_id, str) else None
+
 
 _STAGE_DIR_RE = re.compile(r"^\.\d{8}T\d{12}Z-[0-9a-f]{4}\.tmp$")
 _LATEST_TMP_RE = re.compile(r"^\.latest\.\d{8}T\d{12}Z-[0-9a-f]{4}\.tmp$")
@@ -263,11 +297,9 @@ def _classify_run_dir(entry: Path) -> str | None:
         return "dry_run"
     # Legacy dry-run dirs (pre-RSI) have no suffix; classify by manifest so
     # they never count against the succeeded retention quota.
-    manifest_path = entry / "render_manifest.json"
-    if manifest_path.is_file():
-        with contextlib.suppress(OSError, json.JSONDecodeError):
-            if json.loads(manifest_path.read_text(encoding="utf-8-sig")).get("status") == "dry_run":
-                return "dry_run"
+    manifest = _read_json_dict(entry / "render_manifest.json")
+    if manifest is not None and manifest.get("status") == "dry_run":
+        return "dry_run"
     return "succeeded"
 
 
@@ -285,11 +317,7 @@ def prune_episode_runs(
     Dry-run dirs have their own quota and never evict real renders.
     """
     removed: list[str] = []
-    latest_run_id: str | None = None
-    latest_path = episode_dir / "latest.json"
-    if latest_path.is_file() and not latest_path.is_symlink():
-        with contextlib.suppress(OSError, json.JSONDecodeError):
-            latest_run_id = json.loads(latest_path.read_text(encoding="utf-8-sig")).get("run_id")
+    latest_run_id = _latest_run_id(episode_dir)
 
     buckets: dict[str, list[Path]] = {"succeeded": [], "failed": [], "dry_run": []}
     for entry in episode_dir.iterdir():
@@ -358,11 +386,7 @@ def _terminate_process_group(proc: subprocess.Popen[bytes], grace_sec: float) ->
 def _find_cached_run(episode_dir: Path, idempotency_key: str) -> dict[str, Any] | None:
     # Search latest first, then older succeeded runs (idempotency must hit
     # even if a different render became latest, or latest.json was deleted).
-    latest_run_id: str | None = None
-    latest_pointer = episode_dir / "latest.json"
-    if latest_pointer.is_file() and not latest_pointer.is_symlink():
-        with contextlib.suppress(OSError, json.JSONDecodeError):
-            latest_run_id = json.loads(latest_pointer.read_text(encoding="utf-8-sig")).get("run_id")
+    latest_run_id = _latest_run_id(episode_dir)
     candidates: list[str] = []
     if latest_run_id:
         candidates.append(latest_run_id)
@@ -386,11 +410,10 @@ def _cached_run_if_matches(episode_dir: Path, run_id: str, idempotency_key: str)
         return None
     manifest_path = run_dir / "render_manifest.json"
     video_path = run_dir / "video.mp4"
-    if not (manifest_path.is_file() and video_path.is_file()) or video_path.is_symlink():
+    if not video_path.is_file() or video_path.is_symlink():
         return None
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
+    manifest = _read_json_dict(manifest_path)
+    if manifest is None:
         return None
     if manifest.get("status") != "succeeded" or manifest.get("idempotency_key") != idempotency_key:
         return None
@@ -517,7 +540,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
     started_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_id = f"{started_at}-{os.urandom(2).hex()}"
 
-    if not re.fullmatch(r"[a-z0-9_-]{1,64}", req.episode_id):
+    if not re.fullmatch(r"[a-z0-9_-]{1,64}", req.episode_id) or req.episode_id in _WINDOWS_RESERVED_IDS:
         raise ValueError(f"Invalid episode_id: {req.episode_id!r}")
     if req.timeout_sec <= 0 or req.stall_timeout_sec <= 0 or req.lock_timeout_sec < 0:
         raise ValueError("timeout_sec/stall_timeout_sec must be > 0 and lock_timeout_sec >= 0")
@@ -576,6 +599,22 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             "metrics": {},
             "error": {"code": "EPISODE_CONFIG_UNREADABLE",
                       "message": f"Cannot read episode config {req.episode_config_path}: {exc}",
+                      "recoverable": True},
+        }
+    if not isinstance(episode_payload, dict):
+        # Publish path already rejects non-object configs; render must too,
+        # instead of AttributeError deep in props/idempotency code.
+        return {
+            "status": "failed",
+            "episode_id": req.episode_id,
+            "run_id": run_id,
+            "idempotency_key": None,
+            "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+            "exit_code": None,
+            "artifacts": {},
+            "metrics": {},
+            "error": {"code": "EPISODE_CONFIG_INVALID",
+                      "message": "Episode config must contain a JSON object",
                       "recoverable": True},
         }
     idem_key = compute_idempotency_key(episode_payload, req)

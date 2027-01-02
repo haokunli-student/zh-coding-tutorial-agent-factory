@@ -722,6 +722,8 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return _err("Invalid arguments: expected an object.")
     if name == "plan_episode":
         unknown = _check_unknown_args("plan_episode", arguments, {"topic", "aspect_ratio"})
         if unknown:

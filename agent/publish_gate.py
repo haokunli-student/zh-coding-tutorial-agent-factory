@@ -70,6 +70,12 @@ def is_valid_episode_id(value: Any) -> bool:
 DEFAULT_APPROVAL_TTL_SEC = 1800
 SECRET_ENV_VAR = "ZH_TUTORIAL_APPROVAL_SECRET"
 MAX_EPISODE_CONFIG_BYTES = 8 * 1024 * 1024
+# Bounds so dry_run spam / hand-placed state cannot grow without limit:
+# pending records kept (oldest dropped), approvals.json load cap, and
+# single-generation audit rotation threshold.
+MAX_APPROVAL_RECORDS = 1000
+MAX_APPROVALS_STATE_BYTES = 8 * 1024 * 1024
+MAX_AUDIT_LOG_BYTES = 16 * 1024 * 1024
 
 CHANNEL_ADAPTER_REFS: dict[str, str] = {
     "bilibili": "scripts/channels_ops.py",
@@ -222,6 +228,10 @@ def _load_approvals(state_dir: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
+        if path.stat().st_size > MAX_APPROVALS_STATE_BYTES:
+            # Oversized state is corrupt/hostile; fail closed (no token
+            # matches) instead of loading it whole on every publish.
+            return {}
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return {}
@@ -246,9 +256,43 @@ def _save_approvals(state_dir: Path, approvals: dict[str, Any], now_epoch: float
         )
 
     approvals = {k: v for k, v in approvals.items() if _keep(v)}
+    if len(approvals) > MAX_APPROVAL_RECORDS:
+        # Dry-run spam must not grow state (and every load/save) without
+        # bound; drop oldest first, a just-issued record is newest.
+        def _created(item: tuple[str, Any]) -> float:
+            created = item[1].get("created_at_epoch", 0)
+            return float(created) if isinstance(created, (int, float)) and not isinstance(created, bool) and math.isfinite(created) else 0.0
+
+        approvals = dict(sorted(approvals.items(), key=_created)[-MAX_APPROVAL_RECORDS:])
     tmp = state_dir / f".approvals.{os.getpid()}.tmp"
     _write_private(tmp, json.dumps(approvals, ensure_ascii=False, indent=2) + "\n")
     tmp.replace(state_dir / "approvals.json")
+    _sweep_token_files(state_dir, approvals)
+
+
+def _sweep_token_files(state_dir: Path, approvals: dict[str, Any]) -> None:
+    """Remove token delivery files whose record is gone or already used.
+
+    Expired/pruned approvals previously left their 0600 token files on
+    disk forever. Caller holds the state lock; a live record's file is
+    kept, foreign entries and directories are untouched.
+    """
+    token_dir = state_dir / "approvals"
+    try:
+        entries = list(token_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not re.fullmatch(r"apv_[0-9a-f]+\.token", entry.name):
+            continue
+        approval_id = entry.name[: -len(".token")]
+        record = approvals.get(approval_id)
+        if record is not None and record.get("used_at_epoch") is None:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            continue
+        with contextlib.suppress(OSError):
+            entry.unlink()
 
 
 def _issue_approval(
@@ -312,6 +356,28 @@ def _consume_approval(
                 break
         if match is None or match_id is None:
             return "mismatch", None
+        expires = match.get("expires_at_epoch", 0)
+        if (
+            isinstance(expires, bool)
+            or not isinstance(expires, (int, float))
+            or not math.isfinite(expires)
+        ):
+            return "expired", match_id  # corrupt record: dead, never crash
+        # Re-verify the HMAC, not just the stored hash: rotating the
+        # approval secret must invalidate pending tokens, otherwise a
+        # leaked secret's tokens stay spendable until expiry.
+        canonical = {
+            "approval_id": match_id,
+            "episode_id": match.get("episode_id"),
+            "channel": match.get("channel"),
+            "artifact_sha256": match.get("artifact_sha256"),
+            "episode_sha256": match.get("episode_sha256"),
+            "expires_at_epoch": match.get("expires_at_epoch"),
+        }
+        raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        expected = "appr_" + hmac.new(_approval_secret(state_dir), raw, hashlib.sha256).hexdigest()[:32]
+        if not hmac.compare_digest(expected, token):
+            return "mismatch", match_id
         if match.get("used_at_epoch") is not None:
             return "replayed", match_id
         expires = match.get("expires_at_epoch", 0)
@@ -343,6 +409,11 @@ def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
     if audit_log_path.exists() and not stat.S_ISREG(audit_log_path.stat().st_mode):
         # FIFO/device would block the append (and the whole publish) forever.
         raise OSError(f"audit log path is not a regular file, refusing: {audit_log_path}")
+    # Single-generation rotation bounds disk growth; readback checks the
+    # rotated file too so recent records survive a rotation boundary.
+    with contextlib.suppress(OSError):
+        if audit_log_path.stat().st_size >= MAX_AUDIT_LOG_BYTES:
+            audit_log_path.replace(audit_log_path.with_name(audit_log_path.name + ".1"))
     entry = {
         **record,
         # Server timestamp last: a record field must never forge it.
@@ -384,17 +455,33 @@ def read_publish_audit(
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     """Read recent publish audit records from JSONL ledger (tokens redacted)."""
-    if limit <= 0:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         return []  # records[-0:] would silently return everything
-    if not audit_log_path.is_file():
-        return []
     # Bounded tail read: audit logs can grow; never load the whole file.
+    # Include the rotated generation when the live file is short, so a
+    # rotation boundary does not hide the most recent records.
     max_bytes = 4 * 1024 * 1024
-    with audit_log_path.open("rb") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        f.seek(max(0, size - max_bytes))
-        raw = f.read().decode("utf-8-sig", errors="replace")
+
+    def _tail(path: Path, budget: int) -> str:
+        if budget <= 0 or not path.is_file() or path.is_symlink():
+            return ""
+        try:
+            with path.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - budget))
+                return f.read().decode("utf-8-sig", errors="replace")
+        except OSError:
+            return ""
+
+    raw_main = _tail(audit_log_path, max_bytes)
+    raw_rotated = _tail(
+        audit_log_path.with_name(audit_log_path.name + ".1"),
+        max_bytes - len(raw_main.encode("utf-8", errors="ignore")),
+    )
+    raw = raw_rotated + raw_main
+    if not raw:
+        return []
     records: list[dict[str, Any]] = []
     for line in raw.splitlines():
         line = line.strip()
