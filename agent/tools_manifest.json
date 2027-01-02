@@ -1,6 +1,6 @@
 {
   "name": "zh-coding-tutorial-agent-factory",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MCP-compatible tool manifest for turning zh-coding-tutorial-factory into an Agent workflow.",
   "source_repo": "haokunli-student/zh-coding-tutorial-factory",
   "tools": [
@@ -9,10 +9,21 @@
       "description": "Generate a structured episode configuration matching contracts/episode.schema.json.",
       "input_schema": {
         "type": "object",
-        "required": ["topic"],
+        "required": [
+          "topic"
+        ],
         "properties": {
-          "topic": { "type": "string" },
-          "aspect_ratio": { "type": "string", "enum": ["16:9", "9:16", "3:4"] }
+          "topic": {
+            "type": "string"
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "enum": [
+              "16:9",
+              "9:16",
+              "3:4"
+            ]
+          }
         }
       },
       "output_contract": "JSON object matching contracts/episode.schema.json"
@@ -25,18 +36,46 @@
       "side_effects": "none",
       "input_schema": {
         "type": "object",
-        "required": ["episode"],
+        "required": [
+          "episode"
+        ],
         "additionalProperties": false,
         "properties": {
-          "episode": { "type": "object" },
-          "strict": { "type": "boolean", "default": false },
-          "max_title_len": { "type": "integer", "minimum": 10, "maximum": 500, "default": 80 },
-          "max_narration_chars": { "type": "integer", "minimum": 100, "maximum": 50000, "default": 4000 },
-          "banned_terms": { "type": "array", "items": { "type": "string" } }
+          "episode": {
+            "type": "object"
+          },
+          "strict": {
+            "type": "boolean",
+            "default": false
+          },
+          "max_title_len": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 500,
+            "default": 80
+          },
+          "max_narration_chars": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 50000,
+            "default": 4000
+          },
+          "banned_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       },
       "output_contract": {
-        "fields": ["passed", "strict", "violations", "warnings", "stats"]
+        "fields": [
+          "passed",
+          "strict",
+          "violations",
+          "warnings",
+          "stats"
+        ]
       }
     },
     {
@@ -49,34 +88,147 @@
       "stall_timeout_sec": 180,
       "input_schema": {
         "type": "object",
-        "required": ["episode_id", "episode_config_path", "factory_root"],
+        "required": [
+          "episode_id",
+          "episode_config_path",
+          "factory_root"
+        ],
         "additionalProperties": false,
         "properties": {
-          "episode_id": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$" },
-          "episode_config_path": { "type": "string" },
-          "factory_root": { "type": "string" },
-          "output_root": { "type": "string", "default": "artifacts/renders" },
-          "aspect_ratio": { "type": "string", "enum": ["16:9", "9:16", "3:4"], "default": "16:9" },
-          "resolution": { "type": "string", "enum": ["720p", "1080p"], "default": "1080p" },
-          "fps": { "type": "integer", "enum": [24, 30, 60], "default": 30 },
-          "dry_run": { "type": "boolean", "default": false },
-          "overwrite": { "type": "boolean", "default": false },
-          "guard_strict": { "type": "boolean", "default": false },
-          "skip_guard": { "type": "boolean", "default": false },
-          "require_entrypoint": { "type": "boolean", "default": false },
-          "keep_succeeded": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3 },
-          "keep_failed": { "type": "integer", "minimum": 0, "maximum": 50, "default": 3 },
-          "timeout_sec": { "type": "integer", "minimum": 30, "maximum": 3600, "default": 900 },
-          "stall_timeout_sec": { "type": "integer", "minimum": 10, "maximum": 1800, "default": 180 },
-          "backend": { "type": "string", "enum": ["placeholder", "remotion"], "default": "placeholder" },
-          "entry_point": { "type": "string", "default": "src/index.ts" },
-          "composition_id": { "type": "string", "default": "TutorialEpisode" },
-          "remotion_concurrency": { "type": "integer", "minimum": 1, "maximum": 64 }
+          "episode_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]{1,64}$"
+          },
+          "episode_config_path": {
+            "type": "string"
+          },
+          "factory_root": {
+            "type": "string"
+          },
+          "output_root": {
+            "type": "string",
+            "default": "artifacts/renders"
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "enum": [
+              "16:9",
+              "9:16",
+              "3:4"
+            ],
+            "default": "16:9"
+          },
+          "resolution": {
+            "type": "string",
+            "enum": [
+              "720p",
+              "1080p"
+            ],
+            "default": "1080p"
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [
+              24,
+              30,
+              60
+            ],
+            "default": 30
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false
+          },
+          "overwrite": {
+            "type": "boolean",
+            "default": false
+          },
+          "guard_strict": {
+            "type": "boolean",
+            "default": false
+          },
+          "skip_guard": {
+            "type": "boolean",
+            "default": false
+          },
+          "require_entrypoint": {
+            "type": "boolean",
+            "default": false
+          },
+          "keep_succeeded": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 3
+          },
+          "keep_failed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50,
+            "default": 3
+          },
+          "timeout_sec": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 3600,
+            "default": 900
+          },
+          "stall_timeout_sec": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 1800,
+            "default": 180
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "placeholder",
+              "remotion"
+            ],
+            "default": "placeholder"
+          },
+          "entry_point": {
+            "type": "string",
+            "default": "src/index.ts"
+          },
+          "composition_id": {
+            "type": "string",
+            "default": "TutorialEpisode"
+          },
+          "remotion_concurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64
+          },
+          "keep_dry_run": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50,
+            "default": 3
+          }
         }
       },
       "output_contract": {
-        "status": ["succeeded", "cached", "validation_failed", "guard_failed", "timed_out", "failed", "dry_run"],
-        "fields": ["episode_id", "run_id", "idempotency_key", "duration_ms", "exit_code", "artifacts", "metrics", "pruned_runs", "error"]
+        "status": [
+          "succeeded",
+          "cached",
+          "validation_failed",
+          "guard_failed",
+          "timed_out",
+          "failed",
+          "dry_run"
+        ],
+        "fields": [
+          "episode_id",
+          "run_id",
+          "idempotency_key",
+          "duration_ms",
+          "exit_code",
+          "artifacts",
+          "metrics",
+          "pruned_runs",
+          "error"
+        ]
       }
     },
     {
@@ -91,22 +243,75 @@
       "requires_approval": true,
       "input_schema": {
         "type": "object",
-        "required": ["episode_id", "channel", "artifact_path"],
+        "required": [
+          "episode_id",
+          "channel",
+          "artifact_path"
+        ],
         "additionalProperties": false,
         "properties": {
-          "episode_id": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$" },
-          "channel": { "type": "string", "enum": ["bilibili", "weixin-channels", "xiaohongshu"] },
-          "artifact_path": { "type": "string" },
-          "episode_config_path": { "type": "string" },
-          "audit_log_path": { "type": "string" },
-          "dry_run": { "type": "boolean", "default": true },
-          "approved": { "type": "boolean", "default": false },
-          "approval_token": { "type": "string" },
-          "guard_strict": { "type": "boolean", "default": false }
+          "episode_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]{1,64}$"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "bilibili",
+              "weixin-channels",
+              "xiaohongshu"
+            ]
+          },
+          "artifact_path": {
+            "type": "string"
+          },
+          "episode_config_path": {
+            "type": "string"
+          },
+          "audit_log_path": {
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": true
+          },
+          "approved": {
+            "type": "boolean",
+            "default": false
+          },
+          "approval_token": {
+            "type": "string"
+          },
+          "guard_strict": {
+            "type": "boolean",
+            "default": false
+          },
+          "reveal_token": {
+            "type": "boolean",
+            "default": false
+          },
+          "allow_unguarded": {
+            "type": "boolean",
+            "default": false
+          },
+          "approval_ttl_sec": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 86400,
+            "default": 1800
+          }
         }
       },
       "output_contract": {
-        "status": ["dry_run_passed", "validation_failed", "approval_required", "approval_mismatch", "approved_handoff"]
+        "status": [
+          "dry_run_passed",
+          "validation_failed",
+          "approval_required",
+          "approval_mismatch",
+          "approval_replayed",
+          "approval_expired",
+          "approved_handoff"
+        ]
       }
     },
     {
@@ -119,14 +324,34 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "episode_id": { "type": "string" },
-          "channel": { "type": "string", "enum": ["bilibili", "weixin-channels", "xiaohongshu"] },
-          "audit_log_path": { "type": "string" },
-          "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+          "episode_id": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "bilibili",
+              "weixin-channels",
+              "xiaohongshu"
+            ]
+          },
+          "audit_log_path": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 50
+          }
         }
       },
       "output_contract": {
-        "fields": ["audit_log_path", "count", "records"]
+        "fields": [
+          "audit_log_path",
+          "count",
+          "records"
+        ]
       }
     }
   ]

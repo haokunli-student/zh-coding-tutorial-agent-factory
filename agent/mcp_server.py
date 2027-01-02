@@ -28,7 +28,7 @@ DEFAULT_AUDIT_LOG = REPO_ROOT / "artifacts" / "publish_audit.jsonl"
 
 SERVER_INFO = {
     "name": "zh-coding-tutorial-agent-factory",
-    "version": "0.2.0",
+    "version": "0.3.0",
 }
 
 SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"]
@@ -173,6 +173,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "require_entrypoint": {"type": "boolean", "default": False},
                     "keep_succeeded": {"type": "integer", "minimum": 1, "maximum": 50, "default": 3},
                     "keep_failed": {"type": "integer", "minimum": 0, "maximum": 50, "default": 3},
+                    "keep_dry_run": {"type": "integer", "minimum": 0, "maximum": 50, "default": 3},
                     "timeout_sec": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 900},
                     "stall_timeout_sec": {"type": "integer", "minimum": 10, "maximum": 1800, "default": 180},
                     "backend": {"type": "string", "enum": ["placeholder", "remotion"], "default": "placeholder"},
@@ -199,6 +200,9 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "approved": {"type": "boolean", "default": False},
                     "approval_token": {"type": "string"},
                     "guard_strict": {"type": "boolean", "default": False},
+                    "reveal_token": {"type": "boolean", "default": False},
+                    "allow_unguarded": {"type": "boolean", "default": False},
+                    "approval_ttl_sec": {"type": "integer", "minimum": 60, "maximum": 86400, "default": 1800},
                 },
             },
         },
@@ -293,6 +297,10 @@ def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
     audit_raw = arguments.get("audit_log_path")
     audit_path = Path(audit_raw).resolve() if isinstance(audit_raw, str) and audit_raw.strip() else DEFAULT_AUDIT_LOG
 
+    approval_ttl_sec = arguments.get("approval_ttl_sec", 1800)
+    if isinstance(approval_ttl_sec, bool) or not isinstance(approval_ttl_sec, int) or not (60 <= approval_ttl_sec <= 86400):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid approval_ttl_sec: expected integer in [60, 86400]."}]}
+
     report = evaluate_publish_request(
         episode_id=episode_id,
         channel=channel,
@@ -303,8 +311,14 @@ def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
         episode_config_path_raw=episode_config_path.strip() if isinstance(episode_config_path, str) else None,
         guard_strict=bool(arguments.get("guard_strict", False)),
         audit_log_path=audit_path,
+        reveal_token=bool(arguments.get("reveal_token", False)),
+        allow_unguarded=bool(arguments.get("allow_unguarded", False)),
+        approval_ttl_sec=approval_ttl_sec,
     )
-    is_error = report["status"] in {"validation_failed", "approval_required", "approval_mismatch"}
+    is_error = report["status"] in {
+        "validation_failed", "approval_required", "approval_mismatch",
+        "approval_replayed", "approval_expired",
+    }
     return {
         "isError": is_error,
         "structuredContent": report,
@@ -460,6 +474,10 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
     if isinstance(keep_failed, bool) or not isinstance(keep_failed, int) or not (0 <= keep_failed <= 50):
         return {"isError": True, "content": [{"type": "text", "text": "Invalid keep_failed: expected integer in [0, 50]."}]}
 
+    keep_dry_run = arguments.get("keep_dry_run", 3)
+    if isinstance(keep_dry_run, bool) or not isinstance(keep_dry_run, int) or not (0 <= keep_dry_run <= 50):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid keep_dry_run: expected integer in [0, 50]."}]}
+
     output_root = Path(arguments.get("output_root", "artifacts/renders"))
     dry_run = bool(arguments.get("dry_run", False))
     overwrite = bool(arguments.get("overwrite", False))
@@ -483,6 +501,7 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         remotion_concurrency=remotion_concurrency,
         keep_succeeded=keep_succeeded,
         keep_failed=keep_failed,
+        keep_dry_run=keep_dry_run,
         require_entrypoint=require_entrypoint,
     )
     result = run_render_episode(req)

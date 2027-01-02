@@ -287,8 +287,9 @@ def test_render_retention_props_adapter_and_cover_artifact(monkeypatch) -> None:
 def test_publish_channel_dry_run_approval_and_readback() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
+        from placeholder_media import placeholder_mp4_bytes
         video_path = tmp_path / "video.mp4"
-        video_path.write_bytes(b"FAKE_MP4_BYTES")
+        video_path.write_bytes(placeholder_mp4_bytes())
         audit_log = tmp_path / "publish_audit.jsonl"
 
         cfg_path = tmp_path / "episode.json"
@@ -309,6 +310,7 @@ def test_publish_channel_dry_run_approval_and_readback() -> None:
                 "episode_config_path": str(cfg_path),
                 "audit_log_path": str(audit_log),
                 "dry_run": True,
+                "reveal_token": True,
             },
         )
         assert dry.get("isError") is not True
@@ -362,9 +364,14 @@ def test_stale_lock_reclaimed_and_entrypoint_traversal_blocked(tmp_path) -> None
 
 def test_publish_token_not_leaked_on_mismatch(tmp_path) -> None:
     import publish_gate
-    art = tmp_path / "v.mp4"; art.write_bytes(b"x")
+    from placeholder_media import placeholder_mp4_bytes
+    art = tmp_path / "v.mp4"; art.write_bytes(placeholder_mp4_bytes())
+    cfg = tmp_path / "ep.json"
+    cfg.write_text(json.dumps({"episode_id": "ep-x", "title": "t", "language": "zh-CN",
+                               "sections": [{"id": "s", "narration": "中文旁白"}]}), encoding="utf-8")
     r = publish_gate.evaluate_publish_request(episode_id="ep-x", channel="bilibili",
-        artifact_path_raw=str(art), dry_run=False, approved=True, approval_token="wrong",
+        artifact_path_raw=str(art), episode_config_path_raw=str(cfg),
+        dry_run=False, approved=True, approval_token="wrong",
         audit_log_path=tmp_path / "a.jsonl")
     assert r["status"] == "approval_mismatch" and "expected_approval_token" not in r
     assert "appr_" not in (tmp_path / "a.jsonl").read_text(encoding="utf-8")

@@ -61,6 +61,7 @@ class RenderRequest:
     remotion_concurrency: int | None = None
     keep_succeeded: int = 3
     keep_failed: int = 3
+    keep_dry_run: int = 3
     require_entrypoint: bool = False
     lock_timeout_sec: float = 5.0
 
@@ -76,8 +77,52 @@ def resolve_dimensions(aspect_ratio: str, resolution: str) -> tuple[int, int]:
     return RESOLUTION_DIMENSIONS[key]
 
 
+_AGENT_DIR = Path(__file__).resolve().parent
+# Agent-side files whose changes alter render output/props.
+_AGENT_SOURCE_FILES = ("render_runner.py", "props_adapter.py", "placeholder_media.py")
+# Factory-side files whose changes alter render output. The entry point is
+# hashed separately (caller-chosen); whole-tree hashing would be unbounded.
+_FACTORY_SOURCE_FILES = (
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "remotion.config.ts", "remotion.config.js", "remotion.config.mjs",
+    "tsconfig.json",
+)
+_MAX_FINGERPRINT_BYTES = 8 * 1024 * 1024
+
+
+def _file_fingerprint(path: Path) -> dict[str, Any] | None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if not path.is_file():
+        return None
+    if size > _MAX_FINGERPRINT_BYTES:
+        return {"bytes": size, "sha256": None, "oversized": True}
+    return {"bytes": size, "sha256": _sha256_file(path)}
+
+
+def source_fingerprint(req: RenderRequest) -> dict[str, Any]:
+    """Hash render-relevant source so a factory/agent code change busts cache."""
+    factory: dict[str, Any] = {}
+    for name in _FACTORY_SOURCE_FILES:
+        fp = _file_fingerprint(req.factory_root / name)
+        if fp is not None:
+            factory[name] = fp
+    entry = _file_fingerprint(req.factory_root / req.entry_point)
+    if entry is not None:
+        factory[f"entry:{req.entry_point}"] = entry
+    agent = {}
+    for name in _AGENT_SOURCE_FILES:
+        fp = _file_fingerprint(_AGENT_DIR / name)
+        if fp is not None:
+            agent[name] = fp
+    return {"factory": factory, "agent": agent}
+
+
 def compute_idempotency_key(episode_payload: dict[str, Any], req: RenderRequest) -> str:
-    """Compute a deterministic SHA-256 idempotency key for a render request."""
+    """Deterministic SHA-256 key over episode spec, render params, and the
+    factory/agent source fingerprint (code changes must not hit stale cache)."""
     canonical = {
         "episode": episode_payload,
         "aspect_ratio": req.aspect_ratio,
@@ -86,6 +131,7 @@ def compute_idempotency_key(episode_payload: dict[str, Any], req: RenderRequest)
         "backend": req.backend,
         "entry_point": req.entry_point,
         "composition_id": req.composition_id,
+        "source": source_fingerprint(req),
     }
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
@@ -158,41 +204,72 @@ def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
             lock_path.unlink()
 
 
-def prune_episode_runs(episode_dir: Path, *, keep_succeeded: int = 3, keep_failed: int = 3) -> list[str]:
-    """Prune old succeeded and .failed run directories while keeping latest.json target."""
+_RUN_DIR_RE = re.compile(r"^\d{8}T\d{12}Z-[0-9a-f]{4}(\.failed|\.dryrun)?$")
+
+
+def _classify_run_dir(entry: Path) -> str | None:
+    """succeeded / failed / dry_run for real run dirs; None = not ours, never prune."""
+    if entry.is_symlink() or not entry.is_dir():
+        return None
+    m = _RUN_DIR_RE.match(entry.name)
+    if not m:
+        return None
+    suffix = m.group(1)
+    if suffix == ".failed":
+        return "failed"
+    if suffix == ".dryrun":
+        return "dry_run"
+    # Legacy dry-run dirs (pre-RSI) have no suffix; classify by manifest so
+    # they never count against the succeeded retention quota.
+    manifest_path = entry / "render_manifest.json"
+    if manifest_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            if json.loads(manifest_path.read_text(encoding="utf-8-sig")).get("status") == "dry_run":
+                return "dry_run"
+    return "succeeded"
+
+
+def prune_episode_runs(
+    episode_dir: Path,
+    *,
+    keep_succeeded: int = 3,
+    keep_failed: int = 3,
+    keep_dry_run: int = 3,
+) -> list[str]:
+    """Prune old run directories per class, keeping the latest.json target.
+
+    Only directories matching the run-id pattern are ever removed; foreign
+    files/dirs and symlinks inside the episode dir are left untouched.
+    Dry-run dirs have their own quota and never evict real renders.
+    """
     removed: list[str] = []
     latest_run_id: str | None = None
     latest_path = episode_dir / "latest.json"
-    if latest_path.is_file():
+    if latest_path.is_file() and not latest_path.is_symlink():
         with contextlib.suppress(OSError, json.JSONDecodeError):
             latest_run_id = json.loads(latest_path.read_text(encoding="utf-8-sig")).get("run_id")
 
-    succeeded_dirs: list[Path] = []
-    failed_dirs: list[Path] = []
+    buckets: dict[str, list[Path]] = {"succeeded": [], "failed": [], "dry_run": []}
     for entry in episode_dir.iterdir():
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
-        if entry.name.endswith(".failed"):
-            failed_dirs.append(entry)
-        else:
-            succeeded_dirs.append(entry)
+        kind = _classify_run_dir(entry)
+        if kind is not None:
+            buckets[kind].append(entry)
+    for dirs in buckets.values():
+        dirs.sort(key=lambda p: p.name, reverse=True)
 
-    succeeded_dirs.sort(key=lambda p: p.name, reverse=True)
-    failed_dirs.sort(key=lambda p: p.name, reverse=True)
-
-    protected = {latest_run_id} if latest_run_id else set()
     kept_ok = 0
-    for d in succeeded_dirs:
-        if d.name in protected or kept_ok < keep_succeeded:
+    for d in buckets["succeeded"]:
+        if d.name == latest_run_id or kept_ok < keep_succeeded:
             kept_ok += 1
             continue
         shutil.rmtree(d, ignore_errors=True)
         removed.append(d.name)
-
-    for d in failed_dirs[keep_failed:]:
+    for d in buckets["failed"][keep_failed:]:
         shutil.rmtree(d, ignore_errors=True)
         removed.append(d.name)
-
+    for d in buckets["dry_run"][keep_dry_run:]:
+        shutil.rmtree(d, ignore_errors=True)
+        removed.append(d.name)
     return removed
 
 
@@ -228,22 +305,19 @@ def _terminate_process_group(proc: subprocess.Popen[bytes], grace_sec: float) ->
 
 
 def _find_cached_run(episode_dir: Path, idempotency_key: str) -> dict[str, Any] | None:
-    latest_pointer = episode_dir / "latest.json"
-    if not latest_pointer.exists():
-        return None
-    try:
-        latest = json.loads(latest_pointer.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return None
-
-    run_id = latest.get("run_id")
-    if not run_id:
-        return None
     # Search latest first, then older succeeded runs (idempotency must hit
-    # even if a different render became latest in between).
-    candidates = [run_id] + sorted(
+    # even if a different render became latest, or latest.json was deleted).
+    latest_run_id: str | None = None
+    latest_pointer = episode_dir / "latest.json"
+    if latest_pointer.is_file() and not latest_pointer.is_symlink():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            latest_run_id = json.loads(latest_pointer.read_text(encoding="utf-8-sig")).get("run_id")
+    candidates: list[str] = []
+    if latest_run_id:
+        candidates.append(latest_run_id)
+    candidates += sorted(
         (d.name for d in episode_dir.iterdir()
-         if d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".failed") and d.name != run_id),
+         if _classify_run_dir(d) == "succeeded" and d.name != latest_run_id),
         reverse=True,
     )
     for cand in candidates:
@@ -254,18 +328,30 @@ def _find_cached_run(episode_dir: Path, idempotency_key: str) -> dict[str, Any] 
 
 
 def _cached_run_if_matches(episode_dir: Path, run_id: str, idempotency_key: str) -> dict[str, Any] | None:
+    if not _RUN_DIR_RE.match(run_id) or run_id.endswith((".failed", ".dryrun")):
+        return None
     run_dir = episode_dir / run_id
+    if run_dir.is_symlink():
+        return None
     manifest_path = run_dir / "render_manifest.json"
     video_path = run_dir / "video.mp4"
-    if not (manifest_path.exists() and video_path.exists()):
+    if not (manifest_path.is_file() and video_path.is_file()) or video_path.is_symlink():
         return None
-
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return None
-
-    if manifest.get("idempotency_key") != idempotency_key:
+    if manifest.get("status") != "succeeded" or manifest.get("idempotency_key") != idempotency_key:
+        return None
+    # Integrity: a truncated/corrupted cached video must not be served.
+    actual_bytes = video_path.stat().st_size
+    if actual_bytes == 0:
+        return None
+    recorded_bytes = manifest.get("video_bytes")
+    if isinstance(recorded_bytes, int) and recorded_bytes != actual_bytes:
+        return None
+    recorded_sha = manifest.get("video_sha256")
+    if isinstance(recorded_sha, str) and recorded_sha and _sha256_file(video_path) != recorded_sha:
         return None
     return {
         "run_id": run_id,
@@ -287,7 +373,7 @@ def _resolve_remotion_bin(factory_root: Path) -> list[str]:
     raise FileNotFoundError("Neither local node_modules/.bin/remotion nor npx was found.")
 
 
-def _build_render_env() -> dict[str, str]:
+def _build_render_env(backend: str = "remotion") -> dict[str, str]:
     env: dict[str, str] = {}
     for key in ("PATH", "HOME", "USERPROFILE", "TMP", "TEMP", "SystemRoot", "COMSPEC", "LANG", "LC_ALL"):
         val = os.environ.get(key)
@@ -295,6 +381,8 @@ def _build_render_env() -> dict[str, str]:
             env[key] = val
     env["CI"] = "true"
     env["REMOTION_TELEMETRY"] = "0"
+    if backend == "placeholder":
+        env["PYTHONPATH"] = str(_AGENT_DIR)
     return env
 
 
@@ -310,10 +398,11 @@ def build_render_command(
             "-c",
             (
                 "import pathlib, sys; "
+                "from placeholder_media import placeholder_mp4_bytes; "
                 "out = pathlib.Path(sys.argv[1]); "
                 "out.mkdir(parents=True, exist_ok=True); "
-                "(out / 'video.mp4').write_bytes(b'REMOTION_PLACEHOLDER_MP4'); "
-                "print('rendered video.mp4', flush=True)"
+                "(out / 'video.mp4').write_bytes(placeholder_mp4_bytes()); "
+                "print('rendered placeholder video.mp4', flush=True)"
             ),
             str(stage_dir),
         ]
@@ -461,7 +550,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                 if failed_dir.exists():
                     shutil.rmtree(failed_dir, ignore_errors=True)
                 stage_dir.rename(failed_dir)
-                pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed)
+                pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed, keep_dry_run=req.keep_dry_run)
                 artifacts, metrics = _collect_artifacts_and_metrics(
                     failed_dir, failed_dir / "episode.props.json", include_video=False
                 )
@@ -492,9 +581,13 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                     "factory_root": str(req.factory_root.resolve()),
                 }
                 (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                stage_dir.rename(final_dir)
+                dryrun_dir = episode_dir / f"{run_id}.dryrun"
+                if dryrun_dir.exists():
+                    shutil.rmtree(dryrun_dir, ignore_errors=True)
+                stage_dir.rename(dryrun_dir)
+                pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed, keep_dry_run=req.keep_dry_run)
                 artifacts, metrics = _collect_artifacts_and_metrics(
-                    final_dir, final_dir / "episode.props.json", include_video=False
+                    dryrun_dir, dryrun_dir / "episode.props.json", include_video=False
                 )
                 return {
                     "status": "dry_run",
@@ -505,6 +598,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                     "exit_code": 0,
                     "artifacts": artifacts,
                     "metrics": metrics,
+                    "pruned_runs": pruned,
                     "error": None,
                 }
 
@@ -512,7 +606,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                 "cwd": str(req.factory_root.resolve()),
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.STDOUT,
-                "env": _build_render_env(),
+                "env": _build_render_env(req.backend),
             }
             if os.name == "nt":
                 popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -593,6 +687,8 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                 "props_path": str(props_path),
                 "exit_code": exit_code,
                 "command": cmd,
+                "video_bytes": video_stage_path.stat().st_size if render_ok else None,
+                "video_sha256": _sha256_file(video_stage_path) if render_ok else None,
                 "error": error_obj,
             }
             (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -612,7 +708,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                 tmp_latest.write_text(json.dumps(latest_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 tmp_latest.replace(episode_dir / "latest.json")
 
-            pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed)
+            pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed, keep_dry_run=req.keep_dry_run)
 
             return {
                 "status": status,

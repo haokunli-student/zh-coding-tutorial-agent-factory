@@ -27,16 +27,31 @@ def _make_episode_id(topic: str) -> str:
 
 
 def build_episode_plan(topic: str, aspect_ratio: str = "16:9") -> dict[str, Any]:
+    # Collapse whitespace/newlines so a pasted topic cannot inject line breaks
+    # into the title or narration template.
+    clean_topic = re.sub(r"\s+", " ", topic).strip()
     return {
-        "episode_id": _make_episode_id(topic),
-        "title": topic.strip(),
+        "episode_id": _make_episode_id(clean_topic),
+        "title": clean_topic,
         "language": "zh-CN",
         "aspect_ratio": aspect_ratio,
         "publish_targets": ["bilibili", "weixin-channels", "xiaohongshu"],
         "sections": [
-            {"id": "hook", "narration": f"Intro & problem framing: {topic}", "duration_sec": 20},
-            {"id": "core", "narration": "Step-by-step code walkthrough & edge cases.", "duration_sec": 90},
-            {"id": "recap", "narration": "Summary & reproducible takeaway.", "duration_sec": 20},
+            {
+                "id": "hook",
+                "narration": f"这一集我们来聊「{clean_topic}」。先看一个最容易踩的坑，再给出正确写法。",
+                "duration_sec": 20,
+            },
+            {
+                "id": "core",
+                "narration": "接下来一步步拆代码：先讲清原理，再逐行走一遍实现，最后把边界情况和常见报错过一遍。",
+                "duration_sec": 90,
+            },
+            {
+                "id": "recap",
+                "narration": "最后总结一下：记住这三个要点，照着视频里的代码自己复现一遍，就能真正掌握。",
+                "duration_sec": 20,
+            },
         ],
     }
 

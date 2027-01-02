@@ -1,23 +1,48 @@
-"""Approval-gated publish validator, audit ledger, and dry-run planner for social channels.
+"""Approval-gated publish validator, audit ledger, and dry-run planner.
 
 Mirrors the upstream publishing adapters in `zh-coding-tutorial-factory`
-(`tools/weixin-channels/web_publisher.py`, `tools/xiaohongshu/web_publisher.py`)
 without executing live browser automation or reading session cookies.
+
+Approval model (tightened in RSI round 1):
+- Tokens are HMACs keyed by a server-side secret (env
+  ``ZH_TUTORIAL_APPROVAL_SECRET`` or a 0600 secret file in the approval state
+  dir), so a caller who knows every input still cannot recompute a token.
+- ``dry_run`` does NOT return the token by default. It issues an
+  ``approval_id`` and delivers the token via a 0600 file in
+  ``<state_dir>/approvals/`` for the human operator. ``reveal_token=True``
+  restores the old inline delivery for trusted local callers and is
+  audit-logged.
+- Tokens are single-use and expire (default 30 min); replay and expiry are
+  distinct statuses. The token binds episode_id, channel, artifact SHA-256
+  and the episode payload hash (not the artifact path: identical bytes at a
+  new path are the same reviewed content).
+- Publishing requires an episode config (content guard) unless the caller
+  explicitly passes ``allow_unguarded=True``, which is audit-logged.
+- Every request runs the media probe (see media_probe.py): fake/undersized/
+  non-MP4 artifacts fail validation before any token is issued or consumed.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import hmac
 import json
+import os
 import re
+import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from content_guard_adapter import guard_episode_content
+from media_probe import probe_media
 
 ALLOWED_CHANNELS: tuple[str, ...] = ("bilibili", "weixin-channels", "xiaohongshu")
 EPISODE_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
+DEFAULT_APPROVAL_TTL_SEC = 1800
+SECRET_ENV_VAR = "ZH_TUTORIAL_APPROVAL_SECRET"
 
 CHANNEL_ADAPTER_REFS: dict[str, str] = {
     "bilibili": "scripts/channels_ops.py",
@@ -26,42 +51,218 @@ CHANNEL_ADAPTER_REFS: dict[str, str] = {
 }
 
 
-def compute_approval_token(
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _payload_digest(episode_payload: dict[str, Any] | None) -> str:
+    raw = json.dumps(
+        episode_payload or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
+
+
+def _approval_secret(state_dir: Path) -> bytes:
+    env_secret = os.environ.get(SECRET_ENV_VAR)
+    if env_secret:
+        return env_secret.encode("utf-8")
+    secret_path = state_dir / ".approval_secret"
+    if secret_path.is_file():
+        existing = secret_path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing.encode("utf-8")
+    generated = secrets.token_hex(32)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(secret_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:  # another process generated it first
+        return secret_path.read_text(encoding="utf-8").strip().encode("utf-8")
+    try:
+        os.write(fd, generated.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return generated.encode("utf-8")
+
+
+@contextlib.contextmanager
+def _state_lock(state_dir: Path, timeout_sec: float = 10.0) -> Iterator[None]:
+    """Serialize approval-state read-modify-write so a token cannot be spent twice."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / ".approvals.lock"
+    deadline = time.monotonic() + timeout_sec
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            break
+        except FileExistsError:
+            # Reclaim a lock abandoned by a crashed process (mtime heuristic).
+            with contextlib.suppress(OSError):
+                if time.time() - lock_path.stat().st_mtime > 60:
+                    lock_path.unlink()
+                    continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring approval state lock {lock_path}")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
+
+
+def _load_approvals(state_dir: Path) -> dict[str, Any]:
+    path = state_dir / "approvals.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_approvals(state_dir: Path, approvals: dict[str, Any], now_epoch: float | None = None) -> None:
+    # Prune long-dead records so the state file stays bounded.
+    cutoff = (time.time() if now_epoch is None else now_epoch) - 7 * 24 * 3600
+    approvals = {
+        k: v for k, v in approvals.items()
+        if not isinstance(v, dict) or v.get("expires_at_epoch", 0) > cutoff
+    }
+    tmp = state_dir / f".approvals.{os.getpid()}.tmp"
+    _write_private(tmp, json.dumps(approvals, ensure_ascii=False, indent=2) + "\n")
+    tmp.replace(state_dir / "approvals.json")
+
+
+def _issue_approval(
     *,
+    state_dir: Path,
     episode_id: str,
     channel: str,
-    artifact_path: Path,
-    episode_payload: dict[str, Any] | None = None,
-) -> str:
-    """Deterministic approval token binding episode_id, channel, artifact, and content."""
-    artifact_digest = ""
-    if artifact_path.is_file():
-        h = hashlib.sha256()
-        with artifact_path.open("rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(chunk)
-        artifact_digest = h.hexdigest()
-
+    artifact_sha256: str,
+    episode_digest: str,
+    ttl_sec: int,
+    now_epoch: float,
+) -> tuple[str, str, float]:
+    """Create a pending approval; return (approval_id, token, expires_at_epoch)."""
+    approval_id = f"apv_{secrets.token_hex(8)}"
+    expires_at = now_epoch + ttl_sec
     canonical = {
+        "approval_id": approval_id,
         "episode_id": episode_id,
         "channel": channel,
-        "artifact_path": str(artifact_path.resolve()),
-        "artifact_sha256": artifact_digest,
-        "episode": episode_payload or {},
+        "artifact_sha256": artifact_sha256,
+        "episode_sha256": episode_digest,
+        "expires_at_epoch": int(expires_at),
     }
-    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return f"appr_{hashlib.sha256(raw).hexdigest()[:16]}"
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    token = "appr_" + hmac.new(_approval_secret(state_dir), raw, hashlib.sha256).hexdigest()[:32]
+    with _state_lock(state_dir):
+        approvals = _load_approvals(state_dir)
+        approvals[approval_id] = {
+            **canonical,
+            "token_sha256": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            "created_at_epoch": int(now_epoch),
+            "used_at_epoch": None,
+        }
+        _save_approvals(state_dir, approvals, now_epoch)
+    _write_private(state_dir / "approvals" / f"{approval_id}.token", token + "\n")
+    return approval_id, token, expires_at
+
+
+def _consume_approval(
+    *,
+    state_dir: Path,
+    token: str,
+    episode_id: str,
+    channel: str,
+    artifact_sha256: str,
+    episode_digest: str,
+    now_epoch: float,
+) -> tuple[str, str | None]:
+    """Spend a token. Returns (outcome, approval_id); outcome in
+    ok / mismatch / replayed / expired."""
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _state_lock(state_dir):
+        approvals = _load_approvals(state_dir)
+        match_id: str | None = None
+        match: dict[str, Any] | None = None
+        for approval_id, record in approvals.items():
+            if isinstance(record, dict) and hmac.compare_digest(
+                str(record.get("token_sha256", "")), token_hash
+            ):
+                match_id, match = approval_id, record
+                break
+        if match is None or match_id is None:
+            return "mismatch", None
+        if match.get("used_at_epoch") is not None:
+            return "replayed", match_id
+        if now_epoch > float(match.get("expires_at_epoch", 0)):
+            return "expired", match_id
+        if (
+            match.get("episode_id") != episode_id
+            or match.get("channel") != channel
+            or match.get("artifact_sha256") != artifact_sha256
+            or match.get("episode_sha256") != episode_digest
+        ):
+            return "mismatch", match_id
+        match["used_at_epoch"] = int(now_epoch)
+        approvals[match_id] = match
+        _save_approvals(state_dir, approvals, now_epoch)
+    with contextlib.suppress(OSError):
+        (state_dir / "approvals" / f"{match_id}.token").unlink()
+    return "ok", match_id
 
 
 def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
-    """Append an audit event to a JSONL ledger."""
+    """Append an audit event to a JSONL ledger. Never write token values here."""
     audit_log_path.parent.mkdir(parents=True, exist_ok=True)
     entry = {
         "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         **record,
     }
-    with audit_log_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    fd = os.open(str(audit_log_path), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))  # single write: no interleaving
+    finally:
+        os.close(fd)
+
+
+_TOKEN_VALUE_RE = re.compile(r"appr_[0-9a-f]{8,}")
+
+
+def _redact_record(record: Any) -> Any:
+    """Strip token values from audit records (incl. legacy logs) on readback."""
+    if isinstance(record, dict):
+        return {
+            k: ("<redacted>" if "token" in k.lower() and isinstance(v, str) else _redact_record(v))
+            for k, v in record.items()
+        }
+    if isinstance(record, list):
+        return [_redact_record(v) for v in record]
+    if isinstance(record, str):
+        return _TOKEN_VALUE_RE.sub("appr_<redacted>", record)
+    return record
 
 
 def read_publish_audit(
@@ -71,23 +272,32 @@ def read_publish_audit(
     channel: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Read recent publish audit records from JSONL ledger."""
+    """Read recent publish audit records from JSONL ledger (tokens redacted)."""
     if not audit_log_path.is_file():
         return []
+    # Bounded tail read: audit logs can grow; never load the whole file.
+    max_bytes = 4 * 1024 * 1024
+    with audit_log_path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - max_bytes))
+        raw = f.read().decode("utf-8-sig", errors="replace")
     records: list[dict[str, Any]] = []
-    for line in audit_log_path.read_text(encoding="utf-8-sig").splitlines():
-        raw = line.strip()
-        if not raw:
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
             continue
         try:
-            item = json.loads(raw)
+            item = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
             continue
         if episode_id and item.get("episode_id") != episode_id:
             continue
         if channel and item.get("channel") != channel:
             continue
-        records.append(item)
+        records.append(_redact_record(item))
     return records[-limit:]
 
 
@@ -102,9 +312,24 @@ def evaluate_publish_request(
     episode_config_path_raw: str | None = None,
     guard_strict: bool = False,
     audit_log_path: Path | None = None,
+    reveal_token: bool = False,
+    allow_unguarded: bool = False,
+    approval_ttl_sec: int = DEFAULT_APPROVAL_TTL_SEC,
+    approval_state_dir: Path | None = None,
+    ffprobe_bin: str | None = None,
+    _now_epoch: float | None = None,
 ) -> dict[str, Any]:
-    """Validate artifacts, content guard, and explicit approval gate for publishing."""
+    """Validate artifact/media/guard and enforce the human approval gate."""
+    now_epoch = time.time() if _now_epoch is None else _now_epoch
+    if approval_state_dir is not None:
+        state_dir = approval_state_dir
+    elif audit_log_path is not None:
+        state_dir = audit_log_path.parent
+    else:
+        state_dir = Path("artifacts")
+
     errors: list[str] = []
+    warnings: list[str] = []
     if not EPISODE_ID_PATTERN.match(episode_id):
         errors.append("episode_id must match ^[a-z0-9_-]{1,64}$")
     if channel not in ALLOWED_CHANNELS:
@@ -113,13 +338,18 @@ def evaluate_publish_request(
     artifact_path = Path(artifact_path_raw).resolve()
     artifact_exists = artifact_path.is_file()
     artifact_bytes = artifact_path.stat().st_size if artifact_exists else 0
+    artifact_sha256 = _sha256_file(artifact_path) if artifact_exists and artifact_bytes else ""
+    media_probe: dict[str, Any] | None = None
     if not artifact_exists:
         errors.append(f"artifact not found: {artifact_path}")
-    elif artifact_bytes == 0:
-        errors.append(f"artifact is empty: {artifact_path}")
+    else:
+        media_probe = probe_media(artifact_path, ffprobe_bin=ffprobe_bin)
+        errors.extend(f"media probe: {e}" for e in media_probe["errors"])
+        warnings.extend(f"media probe: {w}" for w in media_probe["warnings"])
 
     episode_payload: dict[str, Any] | None = None
     guard_report: dict[str, Any] | None = None
+    guard_skipped = False
     if episode_config_path_raw:
         cfg_path = Path(episode_config_path_raw).resolve()
         if not cfg_path.is_file():
@@ -131,6 +361,11 @@ def evaluate_publish_request(
                     errors.append("episode_config_path must contain a JSON object")
                 else:
                     episode_payload = loaded
+                    if loaded.get("episode_id") != episode_id:
+                        errors.append(
+                            f"episode_config episode_id {loaded.get('episode_id')!r} does not "
+                            f"match publish episode_id {episode_id!r}"
+                        )
                     guard_report = guard_episode_content(loaded, strict=guard_strict)
                     if not guard_report["passed"]:
                         errors.append(
@@ -139,122 +374,105 @@ def evaluate_publish_request(
                         )
             except (OSError, json.JSONDecodeError) as exc:
                 errors.append(f"failed to parse episode_config_path: {exc}")
+    elif allow_unguarded:
+        guard_skipped = True
+        warnings.append("episode_config_path not provided and allow_unguarded=true: content guard skipped")
+    else:
+        errors.append(
+            "episode_config_path is required so the content guard can run "
+            "(or pass allow_unguarded=true to explicitly skip it)"
+        )
 
-    expected_token = compute_approval_token(
-        episode_id=episode_id,
-        channel=channel,
-        artifact_path=artifact_path,
-        episode_payload=episode_payload,
-    )
+    base: dict[str, Any] = {
+        "requires_approval": True,
+        "episode_id": episode_id,
+        "channel": channel,
+        "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
+        "artifacts": {
+            "path": str(artifact_path),
+            "exists": artifact_exists,
+            "bytes": artifact_bytes,
+            "sha256": artifact_sha256 or None,
+        },
+        "media_probe": media_probe,
+        "guard_report": guard_report,
+        "guard_skipped": guard_skipped,
+        "warnings": warnings,
+    }
+    approval_id: str | None = None
+    token_revealed = False
 
     if errors:
         result = {
-            "status": "validation_failed",
-            "requires_approval": True,
-            "approved": approved,
-            "dry_run": dry_run,
-            "episode_id": episode_id,
-            "channel": channel,
-            "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-            "artifacts": {
-                "path": str(artifact_path),
-                "exists": artifact_exists,
-                "bytes": artifact_bytes,
-            },
-            "guard_report": guard_report,
+            **base, "status": "validation_failed", "approved": approved, "dry_run": dry_run,
             "errors": errors,
-            "error": {
-                "code": "PUBLISH_VALIDATION_FAILED",
-                "message": "; ".join(errors),
-                "recoverable": True,
-            },
+            "error": {"code": "PUBLISH_VALIDATION_FAILED",
+                      "message": "; ".join(errors), "recoverable": True},
         }
     elif dry_run:
+        approval_id, token, expires_at = _issue_approval(
+            state_dir=state_dir, episode_id=episode_id, channel=channel,
+            artifact_sha256=artifact_sha256, episode_digest=_payload_digest(episode_payload),
+            ttl_sec=approval_ttl_sec, now_epoch=now_epoch,
+        )
+        token_revealed = reveal_token
         result = {
-            "status": "dry_run_passed",
-            "requires_approval": True,
-            "approved": approved,
-            "dry_run": True,
-            "episode_id": episode_id,
-            "channel": channel,
-            "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-            "expected_approval_token": expected_token,
-            "artifacts": {
-                "path": str(artifact_path),
-                "exists": True,
-                "bytes": artifact_bytes,
-            },
-            "guard_report": guard_report,
-            "errors": [],
-            "error": None,
+            **base, "status": "dry_run_passed", "approved": approved, "dry_run": True,
+            "approval_id": approval_id,
+            "approval_expires_at": datetime.fromtimestamp(expires_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "token_delivery": "inline_revealed" if reveal_token else "file",
+            "token_file": str((state_dir / "approvals" / f"{approval_id}.token").resolve()),
+            "errors": [], "error": None,
         }
+        if reveal_token:
+            result["expected_approval_token"] = token
     elif not approved:
         result = {
-            "status": "approval_required",
-            "requires_approval": True,
-            "approved": False,
-            "dry_run": False,
-            "episode_id": episode_id,
-            "channel": channel,
-            "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-            "artifacts": {
-                "path": str(artifact_path),
-                "exists": True,
-                "bytes": artifact_bytes,
-            },
-            "guard_report": guard_report,
+            **base, "status": "approval_required", "approved": False, "dry_run": False,
             "errors": [],
-            "error": {
-                "code": "APPROVAL_REQUIRED",
-                "message": "Explicit human approval (approved=true) is required before publishing.",
-                "recoverable": True,
-            },
+            "error": {"code": "APPROVAL_REQUIRED",
+                      "message": "Explicit human approval (approved=true) is required before publishing.",
+                      "recoverable": True},
         }
-    elif not approval_token or approval_token.strip() != expected_token:
+    elif not approval_token or not approval_token.strip():
         result = {
-            "status": "approval_mismatch",
-            "requires_approval": True,
-            "approved": True,
-            "dry_run": False,
-            "episode_id": episode_id,
-            "channel": channel,
-            "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-            "artifacts": {
-                "path": str(artifact_path),
-                "exists": True,
-                "bytes": artifact_bytes,
-            },
-            "guard_report": guard_report,
-            "errors": ["approval_token does not match expected token (re-run dry_run to obtain it)"],
-            "error": {
-                "code": "APPROVAL_TOKEN_MISMATCH",
-                "message": "Provided approval_token does not match the artifact/episode approval token.",
-                "recoverable": True,
-            },
+            **base, "status": "approval_mismatch", "approved": True, "dry_run": False,
+            "errors": ["approval_token is required (run dry_run first; token is delivered via token_file)"],
+            "error": {"code": "APPROVAL_TOKEN_MISMATCH",
+                      "message": "No approval_token provided.", "recoverable": True},
         }
     else:
-        result = {
-            "status": "approved_handoff",
-            "requires_approval": True,
-            "approved": True,
-            "dry_run": False,
-            "episode_id": episode_id,
-            "channel": channel,
-            "upstream_adapter": CHANNEL_ADAPTER_REFS.get(channel),
-            "approval_token": approval_token.strip(),
-            "artifacts": {
-                "path": str(artifact_path),
-                "exists": True,
-                "bytes": artifact_bytes,
-            },
-            "guard_report": guard_report,
-            "handoff": {
-                "mode": "manual_or_external_adapter",
-                "note": "Approval verified; invoke upstream publisher outside MCP or via explicit runner.",
-            },
-            "errors": [],
-            "error": None,
-        }
+        outcome, approval_id = _consume_approval(
+            state_dir=state_dir, token=approval_token.strip(),
+            episode_id=episode_id, channel=channel,
+            artifact_sha256=artifact_sha256, episode_digest=_payload_digest(episode_payload),
+            now_epoch=now_epoch,
+        )
+        if outcome == "ok":
+            result = {
+                **base, "status": "approved_handoff", "approved": True, "dry_run": False,
+                "approval_id": approval_id,
+                "handoff": {
+                    "mode": "manual_or_external_adapter",
+                    "note": "Approval verified and consumed (single-use); invoke upstream publisher outside MCP or via explicit runner.",
+                },
+                "errors": [], "error": None,
+            }
+        else:
+            status, code, message = {
+                "replayed": ("approval_replayed", "APPROVAL_TOKEN_REPLAYED",
+                             "Approval token was already consumed; tokens are single-use. Re-run dry_run for a new approval."),
+                "expired": ("approval_expired", "APPROVAL_TOKEN_EXPIRED",
+                            "Approval token expired. Re-run dry_run for a new approval."),
+                "mismatch": ("approval_mismatch", "APPROVAL_TOKEN_MISMATCH",
+                             "Provided approval_token does not match a pending approval for this artifact/episode/channel."),
+            }[outcome]
+            result = {
+                **base, "status": status, "approved": True, "dry_run": False,
+                "approval_id": approval_id,
+                "errors": [message],
+                "error": {"code": code, "message": message, "recoverable": True},
+            }
 
     if audit_log_path is not None:
         append_publish_audit(
@@ -266,7 +484,13 @@ def evaluate_publish_request(
                 "approved": approved,
                 "dry_run": dry_run,
                 "artifact_path": str(artifact_path),
-                "approval_token_present": bool(result.get("approval_token") or result.get("expected_approval_token")),
+                "artifact_sha256": artifact_sha256 or None,
+                "approval_id": approval_id,
+                "approval_token_present": bool(approval_token),
+                "token_revealed_inline": token_revealed,
+                "guard_skipped": guard_skipped,
+                "media_probe_method": (media_probe or {}).get("method"),
+                "media_probe_degraded": (media_probe or {}).get("degraded"),
             },
         )
     return result
