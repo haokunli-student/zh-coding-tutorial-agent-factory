@@ -138,7 +138,8 @@ def compute_idempotency_key(episode_payload: dict[str, Any], req: RenderRequest)
         "composition_id": req.composition_id,
         "source": source_fingerprint(req),
     }
-    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    # ensure_ascii: lone surrogates in extra config fields must hash, not crash.
+    raw = json.dumps(canonical, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
@@ -252,7 +253,7 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
         if path.stat().st_size > _MAX_POINTER_JSON_BYTES:
             return None
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -587,7 +588,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
         }
     try:
         episode_payload = loads_strict(req.episode_config_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError, StrictJSONError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, StrictJSONError) as exc:
         return {
             "status": "failed",
             "episode_id": req.episode_id,
@@ -664,7 +665,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             )
             props_path = stage_dir / "episode.props.json"
             props_path.write_text(
-                json.dumps(factory_props, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(factory_props, ensure_ascii=True, indent=2) + "\n",
                 encoding="utf-8",
             )
 

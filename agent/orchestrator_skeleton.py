@@ -34,7 +34,9 @@ def _make_episode_id(topic: str) -> str:
 def build_episode_plan(topic: str, aspect_ratio: str = "16:9") -> dict[str, Any]:
     # Collapse whitespace/newlines so a pasted topic cannot inject line breaks
     # into the title or narration template.
-    clean_topic = re.sub(r"\s+", " ", topic).strip()
+    # Also collapse C0/C1/DEL control chars: an ESC in a pasted topic would
+    # otherwise reach the title/narration and terminal-escape any log view.
+    clean_topic = re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", topic).strip()
     return {
         "episode_id": _make_episode_id(clean_topic),
         "title": clean_topic,
@@ -101,7 +103,10 @@ def main() -> None:
 
     mode = "dry-run" if args.dry_run else "handoff"
     if args.topics_file:
-        topics = [line.strip() for line in args.topics_file.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        try:
+            topics = [line.strip() for line in args.topics_file.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        except (OSError, UnicodeDecodeError) as exc:
+            parser.error(f"Cannot read topics file: {exc}")
         payload: dict[str, Any] = {
             "mode": mode,
             "requires_human_approval_for_publish": True,

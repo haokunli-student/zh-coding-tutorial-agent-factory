@@ -38,7 +38,7 @@ def main() -> None:
 
     try:
         payload = loads_strict(args.handoff_json.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError, StrictJSONError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, StrictJSONError) as exc:
         raise SystemExit(f"Refusing handoff: cannot parse handoff JSON: {exc}")
     if not isinstance(payload, dict):
         raise SystemExit("Refusing handoff: payload must be a JSON object")

@@ -94,7 +94,7 @@ def _sha256_file(path: Path) -> str:
 
 def _payload_digest(episode_payload: dict[str, Any] | None) -> str:
     raw = json.dumps(
-        episode_payload or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        episode_payload or {}, ensure_ascii=True, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -109,6 +109,15 @@ def _write_private(path: Path, text: str) -> None:
         os.close(fd)
     with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
+
+
+def _read_secret_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except UnicodeDecodeError as exc:
+        # Corrupt/binary secret file: fail closed as state I/O, never crash
+        # the gate with a decode error escaping evaluate_publish_request.
+        raise OSError(f"approval secret file is not valid UTF-8: {path}") from exc
 
 
 def _approval_secret(state_dir: Path) -> bytes:
@@ -134,7 +143,7 @@ def _approval_secret(state_dir: Path) -> bytes:
     if secret_path.is_file():
         with contextlib.suppress(OSError):
             os.chmod(secret_path, 0o600)  # tighten pre-existing loose perms
-        existing = secret_path.read_text(encoding="utf-8").strip()
+        existing = _read_secret_text(secret_path)
         if len(existing) >= 32:
             return existing.encode("utf-8")
         # Empty/corrupt secret must never become an empty HMAC key.
@@ -144,7 +153,7 @@ def _approval_secret(state_dir: Path) -> bytes:
     try:
         fd = os.open(str(secret_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:  # another process generated it first
-        existing = secret_path.read_text(encoding="utf-8").strip()
+        existing = _read_secret_text(secret_path)
         if len(existing) < 32:
             raise OSError("approval secret file is corrupt; remove it and retry")
         return existing.encode("utf-8")
@@ -233,7 +242,7 @@ def _load_approvals(state_dir: Path) -> dict[str, Any]:
             # matches) instead of loading it whole on every publish.
             return {}
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -433,15 +442,19 @@ def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
 _TOKEN_VALUE_RE = re.compile(r"appr_[0-9a-f]{8,}")
 
 
-def _redact_record(record: Any) -> Any:
+def _redact_record(record: Any, _depth: int = 0) -> Any:
     """Strip token values from audit records (incl. legacy logs) on readback."""
+    if _depth > 50:
+        # Hand-placed deeply nested audit lines must not RecursionError
+        # the readback; the tail beyond this depth is not operator data.
+        return "<too deep>"
     if isinstance(record, dict):
         return {
-            k: ("<redacted>" if "token" in k.lower() and isinstance(v, str) else _redact_record(v))
+            k: ("<redacted>" if "token" in k.lower() and isinstance(v, str) else _redact_record(v, _depth + 1))
             for k, v in record.items()
         }
     if isinstance(record, list):
-        return [_redact_record(v) for v in record]
+        return [_redact_record(v, _depth + 1) for v in record]
     if isinstance(record, str):
         return _TOKEN_VALUE_RE.sub("appr_<redacted>", record)
     return record
@@ -489,7 +502,7 @@ def read_publish_audit(
             continue
         try:
             item = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             continue
         if not isinstance(item, dict):
             continue
@@ -585,7 +598,7 @@ def _evaluate_publish_request(
                             f"content guard failed ({len(guard_report['violations'])} violations, "
                             f"{len(guard_report['warnings'])} warnings)"
                         )
-            except (OSError, json.JSONDecodeError, StrictJSONError) as exc:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, StrictJSONError) as exc:
                 errors.append(f"failed to parse episode_config_path: {exc}")
     elif allow_unguarded:
         guard_skipped = True

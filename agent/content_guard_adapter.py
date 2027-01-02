@@ -97,8 +97,17 @@ def _collect_text_fields(episode: dict[str, Any]) -> tuple[list[tuple[str, str]]
             for k, v in value.items():
                 if isinstance(k, str):
                     walk(k, f"{path}.<key>" if path else "<key>", depth + 1)
-                walk(v, f"{path}.{k}" if path else str(k), depth + 1)
-        elif isinstance(value, list):
+                # Never echo a raw key into the report field path: the key
+                # itself may be a pasted secret, and violations are logged.
+                seg = (
+                    k
+                    if isinstance(k, str)
+                    and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", k)
+                    and not any(pat.search(_normalize_for_scan(k)) for _, pat in SECRET_PATTERNS)
+                    else "<key>"
+                )
+                walk(v, f"{path}.{seg}" if path else seg, depth + 1)
+        elif isinstance(value, (list, tuple)):
             for idx, v in enumerate(value):
                 walk(v, f"{path}[{idx}]", depth + 1)
 
@@ -157,8 +166,15 @@ def guard_episode_content(
     total_narration_chars = 0
 
     # Caller terms extend the defaults; they can never disable them.
-    extra = tuple(t.strip() for t in (banned_terms or ()) if isinstance(t, str) and t.strip())
+    # Cap caller terms: matching is terms x fields, so an unbounded list
+    # (or unbounded term length) is a quadratic-time DoS via one tool call.
+    extra = tuple(
+        t.strip()[:200]
+        for t in list(banned_terms or ())[:1000]
+        if isinstance(t, str) and t.strip()
+    )
     terms = tuple(dict.fromkeys(DEFAULT_BANNED_TERMS + extra))
+    squashed_terms = tuple((term, _squash_for_banned(term)) for term in terms)
     max_title_len = max(1, min(int(max_title_len), 100_000))
     max_narration_chars = max(1, min(int(max_narration_chars), 1_000_000))
 
@@ -185,6 +201,15 @@ def guard_episode_content(
                     }
                 )
 
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_text):
+            violations.append(
+                {
+                    "code": "LONE_SURROGATE",
+                    "field": field,
+                    "message": "text contains lone surrogate characters (invalid Unicode)",
+                }
+            )
+
         for secret_code, pattern in SECRET_PATTERNS:
             if pattern.search(text):
                 violations.append(
@@ -196,8 +221,8 @@ def guard_episode_content(
                 )
 
         squashed = _squash_for_banned(text)
-        for term in terms:
-            if term in text or _squash_for_banned(term) in squashed:
+        for term, squashed_term in squashed_terms:
+            if term in text or (squashed_term and squashed_term in squashed):
                 violations.append(
                     {
                         "code": "BANNED_TERM",

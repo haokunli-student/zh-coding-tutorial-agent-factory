@@ -361,9 +361,11 @@ def _handle_guard_content(arguments: dict[str, Any]) -> dict[str, Any]:
 
     banned_terms = arguments.get("banned_terms")
     if banned_terms is not None and (
-        not isinstance(banned_terms, list) or not all(isinstance(t, str) for t in banned_terms)
+        not isinstance(banned_terms, list)
+        or len(banned_terms) > 1000
+        or not all(isinstance(t, str) and len(t) <= 200 for t in banned_terms)
     ):
-        return {"isError": True, "content": [{"type": "text", "text": "Invalid banned_terms: expected a list of strings."}]}
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid banned_terms: expected a list of at most 1000 strings of at most 200 chars."}]}
 
     report = guard_episode_content(
         arguments.get("episode"),
@@ -557,7 +559,7 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
             f"(limit {MAX_EPISODE_CONFIG_BYTES}).")
     try:
         episode_payload = loads_strict(config_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError, StrictJSONError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, StrictJSONError) as exc:
         return {
             "isError": True,
             "content": [{"type": "text", "text": f"Failed to read episode config JSON: {exc}"}],
@@ -831,7 +833,9 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
 
     if method == "tools/call":
         name = params.get("name", "")
-        arguments = params.get("arguments") or {}
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
         if not isinstance(name, str) or not isinstance(arguments, dict):
             return {
                 "jsonrpc": "2.0",

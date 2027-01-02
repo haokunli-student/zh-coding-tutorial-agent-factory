@@ -18,6 +18,7 @@ layer passed.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import struct
 import subprocess
@@ -103,11 +104,16 @@ def _walk_moov(f, moov_start: int, moov_size: int) -> dict[str, Any]:
     and stsd codec fourccs from inside moov (bounded recursive walk)."""
     info: dict[str, Any] = {"track_types": [], "codecs": []}
 
+    budget = [10000]  # total boxes visited across the moov walk
+
     def walk(start: int, end: int, depth: int) -> None:
         if depth > 6:
             return
         f.seek(start)
         while f.tell() + 8 <= end:
+            budget[0] -= 1
+            if budget[0] < 0:
+                return
             box_start = f.tell()
             try:
                 parsed = _read_box_header(f, end)
@@ -133,12 +139,14 @@ def _walk_moov(f, moov_start: int, moov_size: int) -> dict[str, Any]:
                 f.seek(payload_start + 8)  # version/flags + pre_defined
                 handler = f.read(4)
                 if len(handler) == 4:
-                    info["track_types"].append(handler.decode("latin1"))
+                    if len(info["track_types"]) < 64:
+                        info["track_types"].append(handler.decode("latin1"))
             elif box_type == b"stsd":
                 f.seek(payload_start + 8)  # version/flags + entry_count
                 entry = f.read(8)
                 if len(entry) == 8:
-                    info["codecs"].append(entry[4:8].decode("latin1"))
+                    if len(info["codecs"]) < 64:
+                        info["codecs"].append(entry[4:8].decode("latin1"))
             f.seek(box_start + box_size)
 
     walk(moov_start + 8, moov_start + moov_size, 0)
@@ -162,6 +170,11 @@ def probe_mp4_container(path: Path) -> dict[str, Any]:
         first = True
         try:
             while f.tell() < file_size:
+                if len(boxes) >= 1000:
+                    # A real MP4 has a handful of top-level boxes; millions
+                    # of 8-byte boxes would blow up memory and the report.
+                    errors.append("MP4 has implausibly many top-level boxes (>1000)")
+                    break
                 box_start = f.tell()
                 parsed = _read_box_header(f, file_size)
                 if parsed is None:
@@ -242,13 +255,23 @@ def _probe_with_ffprobe(path: Path, ffprobe_bin: str) -> dict[str, Any]:
     if proc.returncode != 0:
         errors.append(f"ffprobe could not parse artifact as media: {proc.stderr.strip()[:200]}")
         return info
+    if len(proc.stdout) > 4 * 1024 * 1024:
+        errors.append("ffprobe returned implausibly large output")
+        return info
     try:
         data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         errors.append("ffprobe returned unparseable output")
         return info
+    if not isinstance(data, dict):
+        errors.append("ffprobe returned non-object JSON")
+        return info
 
-    streams = data.get("streams") or []
+    streams_raw = data.get("streams")
+    streams = (
+        [s for s in streams_raw[:256] if isinstance(s, dict)]
+        if isinstance(streams_raw, list) else []
+    )
     video = [s for s in streams if s.get("codec_type") == "video"]
     audio = [s for s in streams if s.get("codec_type") == "audio"]
     info["video_streams"] = len(video)
@@ -267,13 +290,18 @@ def _probe_with_ffprobe(path: Path, ffprobe_bin: str) -> dict[str, Any]:
             warnings.append(
                 f"video codec {v.get('codec_name')} may not be accepted by all channels; h264 is safest"
             )
-        info["width"] = v.get("width")
-        info["height"] = v.get("height")
-        if not v.get("width") or not v.get("height"):
-            errors.append("ffprobe video stream has no dimensions")
-        elif min(v["width"], v["height"]) < LOW_RES_SHORT_SIDE:
+        width, height = v.get("width"), v.get("height")
+        dims_ok = (
+            isinstance(width, int) and not isinstance(width, bool) and width > 0
+            and isinstance(height, int) and not isinstance(height, bool) and height > 0
+        )
+        info["width"] = width if dims_ok else None
+        info["height"] = height if dims_ok else None
+        if not dims_ok:
+            errors.append("ffprobe video stream has no valid dimensions")
+        elif min(width, height) < LOW_RES_SHORT_SIDE:
             warnings.append(
-                f"video resolution {v['width']}x{v['height']} is below {LOW_RES_SHORT_SIDE}p short side"
+                f"video resolution {width}x{height} is below {LOW_RES_SHORT_SIDE}p short side"
             )
     if not audio:
         warnings.append("no audio stream (tutorial narration would be silent)")
@@ -282,13 +310,16 @@ def _probe_with_ffprobe(path: Path, ffprobe_bin: str) -> dict[str, Any]:
         if audio[0].get("codec_name") not in ("aac", "mp3"):
             warnings.append(f"audio codec {audio[0].get('codec_name')!r} may not be accepted by all channels")
 
-    duration_raw = (data.get("format") or {}).get("duration")
+    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
+    duration_raw = fmt.get("duration")
     try:
         duration = float(duration_raw) if duration_raw is not None else None
     except (TypeError, ValueError):
         duration = None
+    if duration is not None and not math.isfinite(duration):
+        duration = None  # "inf"/"nan" duration must not pass the minimum
     info["duration_sec"] = duration
-    info["format_name"] = (data.get("format") or {}).get("format_name")
+    info["format_name"] = fmt.get("format_name")
     if duration is None:
         errors.append("ffprobe could not determine media duration")
     elif duration < MIN_DURATION_SEC:

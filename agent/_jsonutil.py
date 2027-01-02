@@ -23,7 +23,8 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
         if key in obj:
-            raise StrictJSONError(f"duplicate JSON object key: {key!r}")
+            # Do not echo the key: it may itself be a secret pasted as a field name.
+            raise StrictJSONError("duplicate JSON object key")
         obj[key] = value
     return obj
 
@@ -34,8 +35,11 @@ def _no_constants(name: str) -> Any:
 
 def loads_strict(text: str) -> Any:
     """json.loads that rejects duplicate keys and NaN/Infinity constants."""
-    return json.loads(
-        text,
-        object_pairs_hook=_no_duplicates,
-        parse_constant=_no_constants,
-    )
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_no_duplicates,
+            parse_constant=_no_constants,
+        )
+    except RecursionError as exc:
+        raise StrictJSONError("JSON nesting too deep") from exc
