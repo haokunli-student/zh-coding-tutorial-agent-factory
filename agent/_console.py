@@ -11,12 +11,15 @@ import sys
 
 
 def ensure_utf8_stdio() -> None:
-    """Reconfigure stdout/stderr to UTF-8 (replace on error), best effort.
+    """Reconfigure stdin/stdout/stderr to UTF-8 (replace on error), best effort.
 
+    stdin matters as much as stdout: MCP clients send UTF-8 JSON, but a
+    Windows console/pipe defaults stdin to cp1252/GBK, which mojibakes or
+    raises UnicodeDecodeError on Chinese topics and kills the server.
     Streams without reconfigure (pytest capture, StringIO, pipes wrapped by
     embedders) are left untouched; they already handle str correctly.
     """
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
             continue

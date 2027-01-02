@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -99,14 +100,19 @@ def _parse_tkhd(payload: bytes) -> tuple[int, int] | None:
 _CONTAINER_BOXES = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf"}
 
 
-def _walk_moov(f, moov_start: int, moov_size: int) -> dict[str, Any]:
+def _walk_moov(f, moov_start: int, moov_size: int, moov_header_size: int = 8) -> dict[str, Any]:
     """Extract mvhd duration, tkhd dimensions, track handler types (vide/soun)
-    and stsd codec fourccs from inside moov (bounded recursive walk)."""
-    info: dict[str, Any] = {"track_types": [], "codecs": []}
+    and stsd codec fourccs from inside moov (bounded recursive walk).
 
+    Tracks are tracked per-trak (handler + codec together) so the degraded
+    container-only probe can reject a video track whose stsd declares a
+    codec target channels refuse (vp09/mjpeg), instead of passing it just
+    because ffprobe is unavailable.
+    """
+    info: dict[str, Any] = {"track_types": [], "codecs": [], "tracks": []}
     budget = [10000]  # total boxes visited across the moov walk
 
-    def walk(start: int, end: int, depth: int) -> None:
+    def walk(start: int, end: int, depth: int, track: dict[str, Any] | None) -> None:
         if depth > 6:
             return
         f.seek(start)
@@ -123,33 +129,55 @@ def _walk_moov(f, moov_start: int, moov_size: int) -> dict[str, Any]:
                 return
             box_size, box_type, header_size = parsed
             payload_start = box_start + header_size
-            if box_type in _CONTAINER_BOXES:
-                walk(payload_start, box_start + box_size, depth + 1)
+            payload_len = box_size - header_size
+            if box_type == b"trak":
+                child_track: dict[str, Any] = {}
+                walk(payload_start, box_start + box_size, depth + 1, child_track)
+                if child_track and len(info["tracks"]) < 64:
+                    info["tracks"].append(child_track)
+            elif box_type in _CONTAINER_BOXES:
+                walk(payload_start, box_start + box_size, depth + 1, track)
             elif box_type == b"mvhd":
                 f.seek(payload_start)
-                duration = _parse_mvhd(f.read(min(box_size - header_size, 120)))
+                duration = _parse_mvhd(f.read(min(payload_len, 120)))
                 if duration is not None:
                     info["duration_sec"] = duration
             elif box_type == b"tkhd":
                 f.seek(payload_start)
-                dims = _parse_tkhd(f.read(min(box_size - header_size, 200)))
+                dims = _parse_tkhd(f.read(min(payload_len, 200)))
                 if dims and "width" not in info:
                     info["width"], info["height"] = dims
+                if dims and track is not None:
+                    track.setdefault("width", dims[0])
+                    track.setdefault("height", dims[1])
             elif box_type == b"hdlr":
-                f.seek(payload_start + 8)  # version/flags + pre_defined
-                handler = f.read(4)
-                if len(handler) == 4:
+                # Handler type must lie inside this box; a truncated hdlr
+                # previously read the next box's bytes as a fake handler.
+                if payload_len >= 12:
+                    f.seek(payload_start + 8)  # version/flags + pre_defined
+                    handler = f.read(4).decode("latin1")
                     if len(info["track_types"]) < 64:
-                        info["track_types"].append(handler.decode("latin1"))
+                        info["track_types"].append(handler)
+                    if track is not None:
+                        track.setdefault("handler", handler)
             elif box_type == b"stsd":
-                f.seek(payload_start + 8)  # version/flags + entry_count
-                entry = f.read(8)
-                if len(entry) == 8:
-                    if len(info["codecs"]) < 64:
-                        info["codecs"].append(entry[4:8].decode("latin1"))
+                # version/flags + entry_count + first entry header; an
+                # entry_count of 0 declares no codec at all.
+                if payload_len >= 16:
+                    f.seek(payload_start + 4)
+                    entry_count = struct.unpack(">I", f.read(4))[0]
+                    entry = f.read(8)
+                    if entry_count >= 1 and len(entry) == 8:
+                        codec = entry[4:8].decode("latin1")
+                        if len(info["codecs"]) < 64:
+                            info["codecs"].append(codec)
+                        if track is not None:
+                            track.setdefault("codec", codec)
             f.seek(box_start + box_size)
 
-    walk(moov_start + 8, moov_start + moov_size, 0)
+    # moov_header_size: a 64-bit largesize moov has a 16-byte header;
+    # starting the walk at +8 misparses the whole track tree.
+    walk(moov_start + moov_header_size, moov_start + moov_size, 0, None)
     return info
 
 
@@ -188,12 +216,18 @@ def probe_mp4_container(path: Path) -> dict[str, Any]:
                     )
                     break
                 if box_type == b"ftyp":
-                    brand = f.read(4)
-                    major_brand = brand.decode("latin1")
-                    if brand not in KNOWN_MAJOR_BRANDS:
-                        warnings.append(f"unusual ftyp major brand: {major_brand!r}")
+                    # Brand sits after the (possibly 16-byte largesize)
+                    # header, and must lie inside the ftyp box itself.
+                    if box_size - header_size >= 4:
+                        f.seek(box_start + header_size)
+                        brand = f.read(4)
+                        major_brand = brand.decode("latin1")
+                        if brand not in KNOWN_MAJOR_BRANDS:
+                            warnings.append(f"unusual ftyp major brand: {major_brand!r}")
+                    else:
+                        errors.append("ftyp box too small to declare a major brand")
                 if box_type == b"moov":
-                    moov_info = _walk_moov(f, box_start, box_size)
+                    moov_info = _walk_moov(f, box_start, box_size, header_size)
                 first = False
                 f.seek(box_start + box_size)
         except ValueError as exc:
@@ -218,6 +252,21 @@ def probe_mp4_container(path: Path) -> dict[str, Any]:
             errors.append(f"container duration {duration:.2f}s is below {MIN_DURATION_SEC:.0f}s minimum")
         if not moov_info.get("width") or not moov_info.get("height"):
             errors.append("MP4 tkhd dimensions missing or zero")
+        # Codec declared in stsd is knowable without ffprobe: a video
+        # track declaring vp09/mjpeg/etc. must not pass degraded mode
+        # when the ffprobe layer would have rejected the same file.
+        for track in moov_info.get("tracks", []):
+            codec = track.get("codec")
+            if track.get("handler") == "vide" and codec:
+                if codec in ("vp08", "vp09", "mjpeg", "jpeg", "png ", "gif ", "mp4a", "sowt", "twos"):
+                    errors.append(
+                        f"MP4 video track codec {codec!r} is not accepted by target "
+                        "channels (expected h264; re-render with --codec h264)")
+                elif codec not in ("avc1", "avc3", "hev1", "hvc1", "av01", "mp4v", "encv"):
+                    warnings.append(f"unusual MP4 video track codec {codec!r}; h264 is safest")
+            if track.get("handler") == "soun" and codec and codec not in (
+                    "mp4a", "ac-3", "ec-3", "Opus", "opus", "fLaC", "enca"):
+                warnings.append(f"unusual MP4 audio track codec {codec!r}; aac is safest")
     if placeholder:
         warnings.append("artifact carries placeholder-render metadata; it is not real episode content")
 
@@ -229,6 +278,7 @@ def probe_mp4_container(path: Path) -> dict[str, Any]:
         "height": moov_info.get("height"),
         "track_types": moov_info.get("track_types", []),
         "codecs": moov_info.get("codecs", []),
+        "tracks": moov_info.get("tracks", []),
         "placeholder_detected": placeholder,
         "errors": errors,
         "warnings": warnings,
@@ -240,14 +290,20 @@ def _probe_with_ffprobe(path: Path, ffprobe_bin: str) -> dict[str, Any]:
     warnings: list[str] = []
     info: dict[str, Any] = {"errors": errors, "warnings": warnings}
     try:
+        # Allowlisted env like the render subprocess: ffprobe must not
+        # inherit the approval secret or other operator credentials.
+        env = {k: os.environ[k] for k in
+               ("PATH", "HOME", "USERPROFILE", "TMP", "TEMP", "SystemRoot", "LANG", "LC_ALL")
+               if k in os.environ}
         proc = subprocess.run(
             [
                 ffprobe_bin, "-v", "error",
                 "-show_entries", "format=duration,size,format_name",
                 "-show_entries", "stream=codec_type,codec_name,width,height,avg_frame_rate,duration",
+                "-show_entries", "stream_disposition=attached_pic",
                 "-of", "json", str(path),
             ],
-            capture_output=True, text=True, timeout=30, check=False,
+            capture_output=True, text=True, timeout=30, check=False, env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         errors.append(f"ffprobe failed to run: {exc}")
@@ -272,7 +328,14 @@ def _probe_with_ffprobe(path: Path, ffprobe_bin: str) -> dict[str, Any]:
         [s for s in streams_raw[:256] if isinstance(s, dict)]
         if isinstance(streams_raw, list) else []
     )
-    video = [s for s in streams if s.get("codec_type") == "video"]
+    def _is_attached_pic(stream: dict[str, Any]) -> bool:
+        disp = stream.get("disposition")
+        return isinstance(disp, dict) and disp.get("attached_pic") in (1, True)
+
+    # Cover-art streams are codec_type=video too; the real video stream is
+    # the first non-attached-pic one, wherever it sits in stream order.
+    video = [s for s in streams
+             if s.get("codec_type") == "video" and not _is_attached_pic(s)]
     audio = [s for s in streams if s.get("codec_type") == "audio"]
     info["video_streams"] = len(video)
     info["audio_streams"] = len(audio)

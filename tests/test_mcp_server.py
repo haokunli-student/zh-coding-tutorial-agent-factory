@@ -247,8 +247,10 @@ def test_render_retention_props_adapter_and_cover_artifact(monkeypatch) -> None:
                 "-c",
                 (
                     "import pathlib, sys; "
+                    f"sys.path.insert(0, {str(AGENT_DIR)!r}); "
+                    "from placeholder_media import placeholder_mp4_bytes; "
                     "out = pathlib.Path(sys.argv[1]); "
-                    "(out / 'video.mp4').write_bytes(b'MP4'); "
+                    "(out / 'video.mp4').write_bytes(placeholder_mp4_bytes()); "
                     "(out / 'cover.png').write_bytes(b'PNG')"
                 ),
                 str(stage_dir),

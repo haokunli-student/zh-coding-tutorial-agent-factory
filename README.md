@@ -116,6 +116,8 @@ The stdio server exposes 6 tools:
 - Fake/undersized/non-MP4 artifacts fail the media probe (placeholder renders now emit a real tiny MP4 and pass, with a placeholder warning).
 - Render idempotency keys include a factory/agent source fingerprint, so the first render after upgrading (or after factory source changes) misses the old cache once.
 - Dry-run renders land in `<run_id>.dryrun/` with their own retention quota (`keep_dry_run`) and never evict real renders.
+- Render output is container-probed before promotion: a corrupt/undersized `video.mp4` fails as `RENDER_MEDIA_INVALID` instead of becoming `latest.json`/cache. The idempotency fingerprint covers the factory `src/` and `public/` trees (bounded), so scene-component edits bust the cache.
+- `guard_content` also warns on possible personal data (CN mobile numbers, non-example emails); strict mode blocks on it. The pip wheel ships `agent/episode.schema.json`, so the installed `zh-tutorial-mcp` console script works without a repo checkout.
 
 ## License
 

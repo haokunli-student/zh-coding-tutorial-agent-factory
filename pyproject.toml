@@ -21,6 +21,9 @@ zh-tutorial-mcp = "agent.mcp_server:serve_stdio"
 [tool.setuptools.packages.find]
 include = ["agent*"]
 
+[tool.setuptools.package-data]
+agent = ["tools_manifest.json", "episode.schema.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v"

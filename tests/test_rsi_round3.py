@@ -109,7 +109,9 @@ def test_concurrent_render_lock_and_log_cap(tmp_path, monkeypatch) -> None:
             sys.executable, "-c",
             "import sys,time,pathlib; sys.stdout.write('x'*20000000); "
             "sys.stdout.flush(); time.sleep(1); "
-            "pathlib.Path(sys.argv[1],'video.mp4').write_bytes(b'x'*20000)",
+            f"sys.path.insert(0, {str(AGENT_DIR)!r}); "
+            "from placeholder_media import placeholder_mp4_bytes; "
+            "pathlib.Path(sys.argv[1],'video.mp4').write_bytes(placeholder_mp4_bytes())",
             str(stage)])
     req = render_runner.RenderRequest(
         episode_id="ep-r", episode_config_path=cfg, factory_root=factory,

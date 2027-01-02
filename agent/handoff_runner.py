@@ -37,6 +37,8 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        if args.handoff_json.stat().st_size > 1024 * 1024:
+            raise SystemExit("Refusing handoff: handoff JSON too large (limit 1MiB)")
         payload = loads_strict(args.handoff_json.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, StrictJSONError) as exc:
         raise SystemExit(f"Refusing handoff: cannot parse handoff JSON: {exc}")

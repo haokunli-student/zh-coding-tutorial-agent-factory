@@ -104,7 +104,14 @@ def _write_private(path: Path, text: str) -> None:
     flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path), flags, 0o600)
     try:
-        os.write(fd, text.encode("utf-8"))
+        # os.write may write partially (disk pressure, signals); a single
+        # call silently truncated token/state files.
+        data = text.encode("utf-8")
+        while data:
+            written = os.write(fd, data)
+            if written <= 0:
+                raise OSError(f"short write to {path}")
+            data = data[written:]
     finally:
         os.close(fd)
     with contextlib.suppress(OSError):
@@ -113,6 +120,8 @@ def _write_private(path: Path, text: str) -> None:
 
 def _read_secret_text(path: Path) -> str:
     try:
+        if path.stat().st_size > 4096:
+            raise OSError(f"approval secret file implausibly large, refusing: {path}")
         return path.read_text(encoding="utf-8").strip()
     except UnicodeDecodeError as exc:
         # Corrupt/binary secret file: fail closed as state I/O, never crash
@@ -192,8 +201,9 @@ def _pid_alive(pid: int) -> bool:
 
 def _lock_holder_alive(lock_path: Path) -> bool:
     try:
-        pid = int(lock_path.read_text(encoding="ascii").strip())
-    except (OSError, ValueError):
+        with lock_path.open("rb") as f:
+            pid = int(f.read(64).decode("ascii").strip())
+    except (OSError, ValueError, UnicodeDecodeError):
         return False
     return _pid_alive(pid)
 
@@ -274,7 +284,9 @@ def _save_approvals(state_dir: Path, approvals: dict[str, Any], now_epoch: float
 
         approvals = dict(sorted(approvals.items(), key=_created)[-MAX_APPROVAL_RECORDS:])
     tmp = state_dir / f".approvals.{os.getpid()}.tmp"
-    _write_private(tmp, json.dumps(approvals, ensure_ascii=False, indent=2) + "\n")
+    # ensure_ascii: hand-placed records with lone surrogates must not crash
+    # the save (and with it the whole gate) on encode.
+    _write_private(tmp, json.dumps(approvals, ensure_ascii=True, indent=2) + "\n")
     tmp.replace(state_dir / "approvals.json")
     _sweep_token_files(state_dir, approvals)
 
@@ -352,6 +364,10 @@ def _consume_approval(
 ) -> tuple[str, str | None]:
     """Spend a token. Returns (outcome, approval_id); outcome in
     ok / mismatch / replayed / expired."""
+    if not isinstance(token, str) or not token.isascii():
+        # Issued tokens are ASCII hex; anything else (incl. lone surrogates
+        # from JSON \ud800 escapes) is a mismatch, never an encode crash.
+        return "mismatch", None
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     with _state_lock(state_dir):
         approvals = _load_approvals(state_dir)
@@ -434,7 +450,12 @@ def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
     try:
         with contextlib.suppress(OSError):
             os.fchmod(fd, 0o600)  # tighten pre-existing loose perms
-        os.write(fd, line.encode("utf-8"))  # single write: no interleaving
+        data = line.encode("utf-8")
+        while data:  # complete the line even on partial writes
+            written = os.write(fd, data)
+            if written <= 0:
+                raise OSError(f"short write to audit log {audit_log_path}")
+            data = data[written:]
     finally:
         os.close(fd)
 
@@ -492,6 +513,11 @@ def read_publish_audit(
         audit_log_path.with_name(audit_log_path.name + ".1"),
         max_bytes - len(raw_main.encode("utf-8", errors="ignore")),
     )
+    # A rotated file without a trailing newline (hand-edited/truncated)
+    # would otherwise merge its last record with the live file's first,
+    # silently losing both on readback.
+    if raw_rotated and not raw_rotated.endswith("\n") and raw_main:
+        raw_rotated += "\n"
     raw = raw_rotated + raw_main
     if not raw:
         return []
@@ -534,6 +560,15 @@ def _evaluate_publish_request(
 ) -> dict[str, Any]:
     """Validate artifact/media/guard and enforce the human approval gate."""
     now_epoch = time.time() if _now_epoch is None else _now_epoch
+    if not isinstance(now_epoch, (int, float)) or not math.isfinite(now_epoch):
+        now_epoch = time.time()
+    # Clamp TTL to the MCP-advertised range even for direct callers: a
+    # negative TTL issued an already-expired token as dry_run_passed, and
+    # an astronomical one overflowed the expiry timestamp formatting.
+    if isinstance(approval_ttl_sec, bool) or not isinstance(approval_ttl_sec, (int, float)) \
+            or not math.isfinite(approval_ttl_sec):
+        approval_ttl_sec = DEFAULT_APPROVAL_TTL_SEC
+    approval_ttl_sec = max(60, min(int(approval_ttl_sec), 86400))
     if approval_state_dir is not None:
         state_dir = approval_state_dir
     elif audit_log_path is not None:

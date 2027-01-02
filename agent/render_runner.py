@@ -31,9 +31,11 @@ from typing import Any, Iterator
 
 try:
     from ._jsonutil import StrictJSONError, loads_strict
+    from .media_probe import probe_media
     from .props_adapter import build_factory_input_props, validate_factory_entrypoint
 except ImportError:  # direct script execution (python agent/mcp_server.py)
     from _jsonutil import StrictJSONError, loads_strict
+    from media_probe import probe_media
     from props_adapter import build_factory_input_props, validate_factory_entrypoint
 
 RESOLUTION_DIMENSIONS: dict[tuple[str, str], tuple[int, int]] = {
@@ -107,6 +109,50 @@ def _file_fingerprint(path: Path) -> dict[str, Any] | None:
     return {"bytes": size, "sha256": _sha256_file(path)}
 
 
+_MAX_FINGERPRINT_FILES = 2000
+_MAX_FINGERPRINT_TOTAL_BYTES = 64 * 1024 * 1024
+_FINGERPRINT_TREES = ("src", "public")
+_FINGERPRINT_SKIP_DIRS = {"node_modules", ".git", "__pycache__", "dist", "out"}
+
+
+def _tree_fingerprint(root: Path) -> dict[str, Any]:
+    """Bounded recursive fingerprint of a factory source tree.
+
+    The entry point imports scene components; hashing only the entry file
+    meant editing src/scenes/*.tsx silently served the stale cached video.
+    Walk is bounded (file count + total hashed bytes), symlinks are never
+    followed, and overflow is recorded so count/size changes still bust
+    the cache even when content hashing is capped.
+    """
+    files: dict[str, Any] = {}
+    total_bytes = 0
+    overflow = 0
+    if not root.is_dir() or root.is_symlink():
+        return files
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in _FINGERPRINT_SKIP_DIRS
+            and not (Path(dirpath) / d).is_symlink()
+        )
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if len(files) >= _MAX_FINGERPRINT_FILES or total_bytes >= _MAX_FINGERPRINT_TOTAL_BYTES:
+                overflow += 1
+                continue
+            fp = _file_fingerprint(path)
+            if fp is None:
+                continue
+            total_bytes += fp.get("bytes", 0)
+            files[rel] = fp
+    if overflow:
+        files["__overflow__"] = {"files": overflow}
+    return files
+
+
 def source_fingerprint(req: RenderRequest) -> dict[str, Any]:
     """Hash render-relevant source so a factory/agent code change busts cache."""
     factory: dict[str, Any] = {}
@@ -117,6 +163,10 @@ def source_fingerprint(req: RenderRequest) -> dict[str, Any]:
     entry = _file_fingerprint(req.factory_root / req.entry_point)
     if entry is not None:
         factory[f"entry:{req.entry_point}"] = entry
+    for tree in _FINGERPRINT_TREES:
+        tree_fp = _tree_fingerprint(req.factory_root / tree)
+        if tree_fp:
+            factory[f"tree:{tree}"] = tree_fp
     agent = {}
     for name in _AGENT_SOURCE_FILES:
         fp = _file_fingerprint(_AGENT_DIR / name)
@@ -193,9 +243,10 @@ def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
         except FileExistsError:
             reclaim = False
             try:
-                pid = int(lock_path.read_text(encoding="ascii").splitlines()[0].strip())
+                with lock_path.open("rb") as lock_fp:
+                    pid = int(lock_fp.read(64).decode("ascii").splitlines()[0].strip())
                 reclaim = not _pid_alive(pid)
-            except (OSError, ValueError, IndexError):
+            except (OSError, ValueError, IndexError, UnicodeDecodeError):
                 # Empty/corrupt lock: a holder writes its PID immediately, so
                 # an old unreadable lock means a crash between create/write.
                 with contextlib.suppress(OSError):
@@ -413,6 +464,11 @@ def _cached_run_if_matches(episode_dir: Path, run_id: str, idempotency_key: str)
     video_path = run_dir / "video.mp4"
     if not video_path.is_file() or video_path.is_symlink():
         return None
+    with contextlib.suppress(OSError):
+        # Hard link: external inode can mutate after the integrity check,
+        # same reason fresh renders reject linked artifacts.
+        if video_path.stat().st_nlink > 1:
+            return None
     manifest = _read_json_dict(manifest_path)
     if manifest is None:
         return None
@@ -528,7 +584,8 @@ def _collect_artifacts_and_metrics(run_dir: Path, props_path: Path, *, include_v
         metrics["video_sha256"] = _sha256_file(video_path)
 
     cover_path = run_dir / "cover.png"
-    if cover_path.is_file() and not cover_path.is_symlink() and cover_path.stat().st_size > 0:
+    if cover_path.is_file() and not cover_path.is_symlink() \
+            and cover_path.stat().st_nlink <= 1 and cover_path.stat().st_size > 0:
         artifacts["cover_path"] = str(cover_path)
         metrics["cover_bytes"] = cover_path.stat().st_size
         metrics["cover_sha256"] = _sha256_file(cover_path)
@@ -841,9 +898,18 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                     return path.is_file() and path.stat().st_nlink > 1
                 return False
             artifact_symlink = _linked(video_stage_path) or _linked(stage_dir / "cover.png")
+            # A zero exit code plus a non-empty file is not a video: a
+            # 1-byte/corrupt output previously became latest.json and the
+            # idempotency cache. Container-probe before promotion; the
+            # publish gate still runs the full ffprobe layer.
+            media_errors: list[str] = []
+            if (not timed_out) and (not stalled) and exit_code == 0 \
+                    and not artifact_symlink and video_stage_path.is_file():
+                media_errors = probe_media(video_stage_path, ffprobe_bin="")["errors"]
             render_ok = (
                 (not timed_out) and (not stalled) and (exit_code == 0)
                 and not artifact_symlink
+                and not media_errors
                 and video_stage_path.is_file() and video_stage_path.stat().st_size > 0
             )
 
@@ -853,6 +919,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                 error_obj = {
                     "code": (
                         "RENDER_ARTIFACT_SYMLINK" if artifact_symlink
+                        else "RENDER_MEDIA_INVALID" if media_errors
                         else "RENDER_STALLED" if stalled
                         else "RENDER_TIMEOUT" if timed_out
                         else "RENDER_FAILED"
@@ -860,6 +927,8 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                     "message": (
                         "Render produced a symlinked artifact; refusing to publish through it"
                         if artifact_symlink
+                        else "Render output failed media probe: " + "; ".join(media_errors)
+                        if media_errors
                         else f"Render exited with code={exit_code}, timed_out={timed_out}, stalled={stalled}"
                     ),
                     "recoverable": True,

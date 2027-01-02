@@ -24,8 +24,11 @@ def _make_episode_id(topic: str) -> str:
     digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:6]
     if ascii_slug:
         prefix = f"ep-{ascii_slug[:36].rstrip('-')}"
-        # Append short hash if topic contains non-ASCII characters so distinct Chinese topics never collide
-        if any(ord(ch) > 127 for ch in clean):
+        # Append a short hash whenever slugification is lossy (non-ASCII,
+        # uppercase, punctuation, truncation): "NumPy!", "NumPy?" and
+        # "numpy" previously all became ep-numpy and shared one render
+        # directory/cache. Pure lowercase slugs keep their stable id.
+        if not re.fullmatch(r"[a-z0-9]+(?:[ -][a-z0-9]+)*", clean) or len(ascii_slug) > 36:
             return f"{prefix}-{digest}"
         return prefix
     return f"ep-{digest}"
@@ -36,7 +39,11 @@ def build_episode_plan(topic: str, aspect_ratio: str = "16:9") -> dict[str, Any]
     # into the title or narration template.
     # Also collapse C0/C1/DEL control chars: an ESC in a pasted topic would
     # otherwise reach the title/narration and terminal-escape any log view.
-    clean_topic = re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", topic).strip()
+    # Also strip bidi/zero-width format chars: U+202E in a title is a
+    # display-spoofing primitive in every downstream listing.
+    clean_topic = re.sub(
+        r"[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+",
+        " ", topic).strip()
     return {
         "episode_id": _make_episode_id(clean_topic),
         "title": clean_topic,
@@ -104,15 +111,25 @@ def main() -> None:
     mode = "dry-run" if args.dry_run else "handoff"
     if args.topics_file:
         try:
+            # Bounded input: a 200k-line topics file previously produced a
+            # 150MB JSON plan in one shot.
+            if args.topics_file.stat().st_size > 1024 * 1024:
+                parser.error("Topics file too large (limit 1MiB).")
             topics = [line.strip() for line in args.topics_file.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
         except (OSError, UnicodeDecodeError) as exc:
             parser.error(f"Cannot read topics file: {exc}")
+        if len(topics) > 1000:
+            parser.error(f"Too many topics: {len(topics)} (limit 1000).")
+        if any(len(t) > 200 for t in topics):
+            parser.error("Each topic must be at most 200 chars (it becomes the episode title).")
         payload: dict[str, Any] = {
             "mode": mode,
             "requires_human_approval_for_publish": True,
             "batch": build_batch_plan(topics, args.aspect_ratio),
         }
     elif args.topic:
+        if len(args.topic.strip()) > 200:
+            parser.error("Topic must be at most 200 chars (it becomes the episode title).")
         plan = build_episode_plan(args.topic, args.aspect_ratio)
         payload = {
             "mode": mode,

@@ -1,0 +1,82 @@
+{
+  "$id": "https://github.com/haokunli-student/zh-coding-tutorial-agent-factory/contracts/episode.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "aspect_ratio": {
+      "default": "16:9",
+      "enum": [
+        "16:9",
+        "9:16",
+        "3:4"
+      ],
+      "type": "string"
+    },
+    "episode_id": {
+      "pattern": "^[a-z0-9_-]{1,64}$",
+      "type": "string"
+    },
+    "language": {
+      "default": "zh-CN",
+      "pattern": "^[a-z]{2,3}(-[A-Za-z]{2,4})?$",
+      "type": "string"
+    },
+    "publish_targets": {
+      "default": [],
+      "items": {
+        "enum": [
+          "bilibili",
+          "weixin-channels",
+          "xiaohongshu"
+        ],
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "sections": {
+      "items": {
+        "properties": {
+          "code_snippet": {
+            "maxLength": 50000,
+            "type": "string"
+          },
+          "duration_sec": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "number"
+          },
+          "id": {
+            "pattern": "^[a-z0-9_-]{1,64}$",
+            "type": "string"
+          },
+          "narration": {
+            "maxLength": 20000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "narration"
+        ],
+        "type": "object"
+      },
+      "maxItems": 200,
+      "minItems": 1,
+      "type": "array"
+    },
+    "title": {
+      "maxLength": 200,
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "episode_id",
+    "title",
+    "language",
+    "sections"
+  ],
+  "title": "EpisodeConfig",
+  "type": "object"
+}

@@ -59,7 +59,16 @@ except ImportError:  # direct script execution (python agent/mcp_server.py)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "contracts" / "episode.schema.json"
-DEFAULT_AUDIT_LOG = REPO_ROOT / "artifacts" / "publish_audit.jsonl"
+# Packaged copy (kept byte-identical by a regression test): a pip-installed
+# wheel has no contracts/ tree, and the console script must still work.
+PACKAGED_SCHEMA_PATH = Path(__file__).resolve().parent / "episode.schema.json"
+# In a repo checkout the audit ledger lives with the repo; installed into
+# site-packages it must not write there (often read-only), so use cwd.
+DEFAULT_AUDIT_LOG = (
+    REPO_ROOT / "artifacts" / "publish_audit.jsonl"
+    if SCHEMA_PATH.is_file()
+    else Path("artifacts") / "publish_audit.jsonl"
+)
 
 SERVER_INFO = {
     "name": "zh-coding-tutorial-agent-factory",
@@ -71,7 +80,8 @@ EPISODE_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
 
 
 def load_episode_schema() -> dict[str, Any]:
-    return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    path = SCHEMA_PATH if SCHEMA_PATH.is_file() else PACKAGED_SCHEMA_PATH
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 LANGUAGE_PATTERN = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
@@ -136,8 +146,12 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
         if not isinstance(publish_targets, list):
             errors.append("publish_targets must be a list")
         else:
+            if len(publish_targets) > 32:
+                # Unbounded lists produced unbounded error reports (200k
+                # entries -> 200k errors) through one tool call.
+                errors.append("publish_targets must contain at most 32 items")
             seen_targets: set[Any] = set()
-            for idx, target in enumerate(publish_targets):
+            for idx, target in enumerate(publish_targets[:32]):
                 if allowed_targets and target not in allowed_targets:
                     errors.append(f"publish_targets[{idx}] must be one of {allowed_targets}")
                 elif target in seen_targets:
@@ -186,6 +200,8 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
                     ):
                         errors.append(f"sections[{idx}].duration_sec must be a finite number in [1, {MAX_DURATION_SEC}]")
 
+    if len(errors) > 200:
+        errors = errors[:200] + [f"... and {len(errors) - 200} more validation errors (truncated)"]
     return errors
 
 
@@ -871,7 +887,16 @@ def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
         return True
 
     while True:
-        line = input_stream.readline(MAX_LINE_BYTES + 1)
+        try:
+            line = input_stream.readline(MAX_LINE_BYTES + 1)
+        except (UnicodeDecodeError, OSError):
+            # A strict-encoding stdin (or a broken pipe) must not kill the
+            # server with a traceback; report and keep serving if possible.
+            if not emit({"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32700,
+                                   "message": "Parse error: input is not valid UTF-8"}}):
+                return
+            continue
         if not line:
             return
         if len(line) > MAX_LINE_BYTES and not line.endswith("\n"):
