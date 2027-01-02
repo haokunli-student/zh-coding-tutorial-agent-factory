@@ -71,6 +71,22 @@ def validate_factory_entrypoint(
     if entry_point.startswith("-"):
         errors.append(f"entry_point must not look like a CLI flag: {entry_point}")
         return errors
+    # Windows-only path syntax must not slip through POSIX validation:
+    # backslash separators escape differently per-OS, and a colon means an
+    # NTFS alternate data stream (src/index.ts:evil reads a hidden stream,
+    # not the reviewed file). Legitimate entry points use forward slashes.
+    if "\\" in entry_point or ":" in entry_point:
+        errors.append(
+            "entry_point must use forward slashes and contain no ':' "
+            f"(no backslash separators or NTFS ADS): {entry_point}")
+        return errors
+    if any(not seg or (seg not in {".", ".."} and seg != seg.rstrip(". "))
+           for seg in entry_point.split("/")):
+        # Windows strips trailing dots/spaces per segment, so src/index.ts.
+        # and src/index.ts are the same file there but different here.
+        errors.append(
+            f"entry_point has an empty or trailing dot/space segment: {entry_point}")
+        return errors
     resolved_root = factory_root.resolve()
     candidate = (resolved_root / entry_point).resolve()
     if candidate != resolved_root and resolved_root not in candidate.parents:

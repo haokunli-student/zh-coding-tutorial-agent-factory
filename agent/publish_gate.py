@@ -39,8 +39,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 try:
+    from ._jsonutil import StrictJSONError, loads_strict
     from .content_guard_adapter import guard_episode_content
 except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from _jsonutil import StrictJSONError, loads_strict
     from content_guard_adapter import guard_episode_content
 try:
     from .media_probe import probe_media
@@ -113,7 +115,10 @@ def _approval_secret(state_dir: Path) -> bytes:
                 f"{SECRET_ENV_VAR} is set but shorter than 32 chars; "
                 "refusing to key approval tokens with a weak secret"
             )
-        return env_secret.encode("utf-8")
+        # Strip like the secret-file path does, so the same secret supplied
+        # via env (often with a trailing newline from a secret manager) keys
+        # tokens identically.
+        return env_secret.strip().encode("utf-8")
     secret_path = state_dir / ".approval_secret"
     if secret_path.is_symlink():
         raise OSError(f"approval secret path is a symlink, refusing: {secret_path}")
@@ -477,7 +482,7 @@ def _evaluate_publish_request(
             )
         else:
             try:
-                loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                loaded = loads_strict(cfg_path.read_text(encoding="utf-8-sig"))
                 if not isinstance(loaded, dict):
                     errors.append("episode_config_path must contain a JSON object")
                 else:
@@ -493,7 +498,7 @@ def _evaluate_publish_request(
                             f"content guard failed ({len(guard_report['violations'])} violations, "
                             f"{len(guard_report['warnings'])} warnings)"
                         )
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, json.JSONDecodeError, StrictJSONError) as exc:
                 errors.append(f"failed to parse episode_config_path: {exc}")
     elif allow_unguarded:
         guard_skipped = True

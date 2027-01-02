@@ -20,8 +20,10 @@ from typing import Any
 
 try:
     from ._console import ensure_utf8_stdio
+    from ._jsonutil import StrictJSONError, loads_strict
 except ImportError:  # direct script execution (python agent/mcp_server.py)
     from _console import ensure_utf8_stdio
+    from _jsonutil import StrictJSONError, loads_strict
 try:
     from .content_guard_adapter import guard_episode_content
 except ImportError:  # direct script execution (python agent/mcp_server.py)
@@ -554,8 +556,8 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
             f"Episode config too large: {config_size} bytes "
             f"(limit {MAX_EPISODE_CONFIG_BYTES}).")
     try:
-        episode_payload = json.loads(config_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+        episode_payload = loads_strict(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, StrictJSONError) as exc:
         return {
             "isError": True,
             "content": [{"type": "text", "text": f"Failed to read episode config JSON: {exc}"}],
@@ -883,8 +885,8 @@ def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
         if not raw:
             continue
         try:
-            msg = json.loads(raw)
-        except (json.JSONDecodeError, RecursionError) as exc:
+            msg = loads_strict(raw)
+        except (json.JSONDecodeError, StrictJSONError, RecursionError) as exc:
             if not emit({"jsonrpc": "2.0", "id": None,
                          "error": {"code": -32700, "message": f"Parse error: {exc}"}}):
                 return

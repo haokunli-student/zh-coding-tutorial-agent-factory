@@ -30,8 +30,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 try:
+    from ._jsonutil import StrictJSONError, loads_strict
     from .props_adapter import build_factory_input_props, validate_factory_entrypoint
 except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from _jsonutil import StrictJSONError, loads_strict
     from props_adapter import build_factory_input_props, validate_factory_entrypoint
 
 RESOLUTION_DIMENSIONS: dict[tuple[str, str], tuple[int, int]] = {
@@ -530,8 +532,8 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                       "recoverable": True},
         }
     try:
-        episode_payload = json.loads(req.episode_config_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+        episode_payload = loads_strict(req.episode_config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, StrictJSONError) as exc:
         return {
             "status": "failed",
             "episode_id": req.episode_id,

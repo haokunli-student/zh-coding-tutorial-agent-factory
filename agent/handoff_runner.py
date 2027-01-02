@@ -9,8 +9,10 @@ from typing import Any
 
 try:
     from ._console import ensure_utf8_stdio
+    from ._jsonutil import StrictJSONError, loads_strict
 except ImportError:  # direct script execution
     from _console import ensure_utf8_stdio
+    from _jsonutil import StrictJSONError, loads_strict
 
 
 def build_handoff_command(payload: dict[str, Any], factory_root: Path) -> list[str]:
@@ -34,7 +36,10 @@ def main() -> None:
     parser.add_argument("--execute", action="store_true", help="Reserved; this template never executes a publish")
     args = parser.parse_args()
 
-    payload = json.loads(args.handoff_json.read_text(encoding="utf-8-sig"))
+    try:
+        payload = loads_strict(args.handoff_json.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, StrictJSONError) as exc:
+        raise SystemExit(f"Refusing handoff: cannot parse handoff JSON: {exc}")
     if not isinstance(payload, dict):
         raise SystemExit("Refusing handoff: payload must be a JSON object")
     if payload.get("status") != "approved_handoff":
