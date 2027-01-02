@@ -175,22 +175,35 @@ def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
     lock_path = episode_dir / ".render.lock"
     deadline = time.monotonic() + timeout_sec
     fd: int | None = None
+    lock_inode: int | None = None
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.write(fd, str(os.getpid()).encode("ascii"))
+            os.write(fd, f"{os.getpid()}\n{int(time.time())}\n".encode("ascii"))
+            lock_inode = os.fstat(fd).st_ino
             break
         except FileExistsError:
-            # Reclaim stale lock left by a crashed process (dead PID).
+            reclaim = False
             try:
-                pid = int(lock_path.read_text(encoding="ascii").strip())
-                alive = _pid_alive(pid)
-            except (OSError, ValueError):
-                alive = True
-            if not alive:
+                pid = int(lock_path.read_text(encoding="ascii").splitlines()[0].strip())
+                reclaim = not _pid_alive(pid)
+            except (OSError, ValueError, IndexError):
+                # Empty/corrupt lock: a holder writes its PID immediately, so
+                # an old unreadable lock means a crash between create/write.
                 with contextlib.suppress(OSError):
-                    lock_path.unlink()
-                continue
+                    reclaim = time.time() - lock_path.stat().st_mtime > 30
+            if reclaim:
+                # Atomic rename: exactly one contender wins the reclaim, so
+                # two processes cannot both delete each other's fresh lock.
+                trash = episode_dir / f".render.lock.stale.{os.getpid()}.{os.urandom(3).hex()}"
+                try:
+                    os.rename(lock_path, trash)
+                except OSError:
+                    pass
+                else:
+                    with contextlib.suppress(OSError):
+                        trash.unlink()
+                    continue
             if time.monotonic() >= deadline:
                 raise RenderLockError(f"Timed out acquiring lock for {episode_dir}")
             time.sleep(0.05)
@@ -200,8 +213,10 @@ def _episode_lock(episode_dir: Path, timeout_sec: float) -> Iterator[None]:
         if fd is not None:
             with contextlib.suppress(OSError):
                 os.close(fd)
+        # Only remove the lock if it is still the one we created.
         with contextlib.suppress(OSError):
-            lock_path.unlink()
+            if lock_inode is None or lock_path.stat().st_ino == lock_inode:
+                lock_path.unlink()
 
 
 _RUN_DIR_RE = re.compile(r"^\d{8}T\d{12}Z-[0-9a-f]{4}(\.failed|\.dryrun)?$")
@@ -271,6 +286,15 @@ def prune_episode_runs(
         shutil.rmtree(d, ignore_errors=True)
         removed.append(d.name)
     return removed
+
+
+def _clear_rename_target(path: Path) -> None:
+    """Remove a pre-existing rename target (incl. symlink) without following it."""
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        with contextlib.suppress(OSError):
+            path.unlink()
+    elif path.exists():
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _terminate_process_group(proc: subprocess.Popen[bytes], grace_sec: float) -> None:
@@ -468,12 +492,35 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
 
     if not re.fullmatch(r"[a-z0-9_-]{1,64}", req.episode_id):
         raise ValueError(f"Invalid episode_id: {req.episode_id!r}")
+    if req.timeout_sec <= 0 or req.stall_timeout_sec <= 0 or req.lock_timeout_sec < 0:
+        raise ValueError("timeout_sec/stall_timeout_sec must be > 0 and lock_timeout_sec >= 0")
+    if req.keep_succeeded < 0 or req.keep_failed < 0 or req.keep_dry_run < 0:
+        raise ValueError("keep_* retention counts must be >= 0")
     base_cwd = (cwd or Path.cwd()).resolve()
     output_root = _resolve_within(base_cwd, req.output_root)
     episode_dir = output_root / req.episode_id
+    if episode_dir.is_symlink():
+        raise ValueError(f"episode_dir is a symlink, refusing to write through it: {episode_dir}")
     episode_dir.mkdir(parents=True, exist_ok=True)
+    if episode_dir.is_symlink():  # raced creation
+        raise ValueError(f"episode_dir is a symlink, refusing to write through it: {episode_dir}")
 
-    episode_payload = json.loads(req.episode_config_path.read_text(encoding="utf-8-sig"))
+    try:
+        episode_payload = json.loads(req.episode_config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "status": "failed",
+            "episode_id": req.episode_id,
+            "run_id": run_id,
+            "idempotency_key": None,
+            "duration_ms": int((time.monotonic() - started_monotonic) * 1000),
+            "exit_code": None,
+            "artifacts": {},
+            "metrics": {},
+            "error": {"code": "EPISODE_CONFIG_UNREADABLE",
+                      "message": f"Cannot read episode config {req.episode_config_path}: {exc}",
+                      "recoverable": True},
+        }
     idem_key = compute_idempotency_key(episode_payload, req)
 
     try:
@@ -504,9 +551,13 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
 
             final_dir = episode_dir / run_id
             stage_dir = episode_dir / f".{run_id}.tmp"
-            if stage_dir.exists():
+            if stage_dir.is_symlink() or (stage_dir.exists() and not stage_dir.is_dir()):
+                stage_dir.unlink()
+            elif stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
-            stage_dir.mkdir(parents=True, exist_ok=True)
+            stage_dir.mkdir(parents=True, exist_ok=False)
+            if stage_dir.resolve().parent != episode_dir.resolve():
+                raise ValueError(f"stage dir escapes episode dir: {stage_dir}")
 
             factory_props = build_factory_input_props(
                 episode_payload,
@@ -547,8 +598,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                     encoding="utf-8",
                 )
                 failed_dir = episode_dir / f"{run_id}.failed"
-                if failed_dir.exists():
-                    shutil.rmtree(failed_dir, ignore_errors=True)
+                _clear_rename_target(failed_dir)
                 stage_dir.rename(failed_dir)
                 pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed, keep_dry_run=req.keep_dry_run)
                 artifacts, metrics = _collect_artifacts_and_metrics(
@@ -582,8 +632,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
                 }
                 (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 dryrun_dir = episode_dir / f"{run_id}.dryrun"
-                if dryrun_dir.exists():
-                    shutil.rmtree(dryrun_dir, ignore_errors=True)
+                _clear_rename_target(dryrun_dir)
                 stage_dir.rename(dryrun_dir)
                 pruned = prune_episode_runs(episode_dir, keep_succeeded=req.keep_succeeded, keep_failed=req.keep_failed, keep_dry_run=req.keep_dry_run)
                 artifacts, metrics = _collect_artifacts_and_metrics(
@@ -618,53 +667,71 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             exit_code: int | None = None
             last_output_at = time.monotonic()
 
-            with log_path.open("wb") as log_fp:
+            log_bytes_written = 0
+            log_truncated = False
+            MAX_LOG_BYTES = 10 * 1024 * 1024
+            try:
                 proc = subprocess.Popen(cmd, **popen_kwargs)
-                assert proc.stdout is not None
-                # Reader thread: os.set_blocking is POSIX-only, so a direct
-                # read() blocks forever on Windows and timeout/stall checks
-                # would never run while the child is silent.
-                chunks: queue.Queue[bytes | None] = queue.Queue()
-                def _reader() -> None:
+            except OSError as exc:
+                log_path.write_text(f"failed to launch render command: {exc}\n", encoding="utf-8")
+                proc = None  # type: ignore[assignment]
+                exit_code = None
+                timed_out = stalled = False
+            if proc is not None:
+                with log_path.open("wb") as log_fp:
                     assert proc.stdout is not None
+                    # Reader thread: os.set_blocking is POSIX-only, so a direct
+                    # read() blocks forever on Windows and timeout/stall checks
+                    # would never run while the child is silent.
+                    chunks: queue.Queue[bytes | None] = queue.Queue()
+                    def _reader() -> None:
+                        assert proc.stdout is not None
+                        try:
+                            while True:
+                                data = proc.stdout.read(65536)
+                                if not data:
+                                    break
+                                chunks.put(data)
+                        except (OSError, ValueError):
+                            pass
+                        finally:
+                            chunks.put(None)
+                    threading.Thread(target=_reader, daemon=True).start()
                     try:
                         while True:
-                            data = proc.stdout.read(4096)
-                            if not data:
+                            now = time.monotonic()
+                            if now - started_monotonic > req.timeout_sec:
+                                timed_out = True
+                                _terminate_process_group(proc, req.grace_kill_sec)
                                 break
-                            chunks.put(data)
-                    except (OSError, ValueError):
-                        pass
+                            if now - last_output_at > req.stall_timeout_sec:
+                                stalled = True
+                                _terminate_process_group(proc, req.grace_kill_sec)
+                                break
+                            try:
+                                chunk = chunks.get(timeout=0.1)
+                            except queue.Empty:
+                                if proc.poll() is not None:
+                                    break
+                                continue
+                            if chunk is None:
+                                break
+                            # Cap the log; keep draining so the child never
+                            # blocks on a full pipe.
+                            if log_bytes_written < MAX_LOG_BYTES:
+                                piece = chunk[: MAX_LOG_BYTES - log_bytes_written]
+                                log_fp.write(piece)
+                                log_bytes_written += len(piece)
+                                if len(piece) < len(chunk) and not log_truncated:
+                                    log_fp.write(b"\n[render.log truncated at 10MiB]\n")
+                                    log_truncated = True
+                                log_fp.flush()
+                            last_output_at = time.monotonic()
                     finally:
-                        chunks.put(None)
-                threading.Thread(target=_reader, daemon=True).start()
-                try:
-                    while True:
-                        now = time.monotonic()
-                        if now - started_monotonic > req.timeout_sec:
-                            timed_out = True
+                        exit_code = proc.poll()
+                        if exit_code is None:
                             _terminate_process_group(proc, req.grace_kill_sec)
-                            break
-                        if now - last_output_at > req.stall_timeout_sec:
-                            stalled = True
-                            _terminate_process_group(proc, req.grace_kill_sec)
-                            break
-                        try:
-                            chunk = chunks.get(timeout=0.1)
-                        except queue.Empty:
-                            if proc.poll() is not None:
-                                break
-                            continue
-                        if chunk is None:
-                            break
-                        log_fp.write(chunk)
-                        log_fp.flush()
-                        last_output_at = time.monotonic()
-                finally:
-                    exit_code = proc.poll()
-                    if exit_code is None:
-                        _terminate_process_group(proc, req.grace_kill_sec)
-                        exit_code = proc.wait()
+                            exit_code = proc.wait()
 
             video_stage_path = stage_dir / "video.mp4"
             render_ok = (not timed_out) and (not stalled) and (exit_code == 0) and video_stage_path.exists() and video_stage_path.stat().st_size > 0
@@ -694,8 +761,7 @@ def run_render_episode(req: RenderRequest, cwd: Path | None = None) -> dict[str,
             (stage_dir / "render_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
             target_dir = final_dir if render_ok else (episode_dir / f"{run_id}.failed")
-            if target_dir.exists():
-                shutil.rmtree(target_dir, ignore_errors=True)
+            _clear_rename_target(target_dir)
             stage_dir.rename(target_dir)
 
             artifacts, metrics = _collect_artifacts_and_metrics(

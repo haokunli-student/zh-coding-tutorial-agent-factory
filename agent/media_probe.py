@@ -268,10 +268,14 @@ def probe_media(path: Path, *, ffprobe_bin: str | None = None) -> dict[str, Any]
             f"artifact is {file_size} bytes, below {MIN_ARTIFACT_BYTES}-byte minimum for a real video"
         )
 
-    container = probe_mp4_container(path) if file_size > 0 else {
-        "boxes": [], "errors": ["artifact missing or empty"], "warnings": [],
-        "placeholder_detected": False,
-    }
+    try:
+        container = probe_mp4_container(path) if file_size > 0 else {
+            "boxes": [], "errors": ["artifact missing or empty"], "warnings": [],
+            "placeholder_detected": False,
+        }
+    except OSError as exc:
+        container = {"boxes": [], "errors": [f"artifact unreadable: {exc}"],
+                     "warnings": [], "placeholder_detected": False}
     errors.extend(container["errors"])
     warnings.extend(container["warnings"])
 

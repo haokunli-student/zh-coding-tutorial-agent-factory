@@ -73,6 +73,8 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
         errors.append("episode_id must match ^[a-z0-9_-]{1,64}$")
 
     title = payload.get("title")
+    if isinstance(title, str) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in title):
+        errors.append("title must not contain lone surrogate characters")
     if "title" in payload and (not isinstance(title, str) or not title.strip()):
         errors.append("title must be a non-empty string")
     elif isinstance(title, str) and len(title) > MAX_TITLE_LEN:
@@ -128,6 +130,8 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
                 else:
                     seen_ids.add(sec_id)
                 narration = sec.get("narration")
+                if isinstance(narration, str) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in narration):
+                    errors.append(f"sections[{idx}].narration must not contain lone surrogate characters")
                 if not isinstance(narration, str) or not narration.strip():
                     errors.append(f"sections[{idx}].narration must be a non-empty string")
                 elif len(narration) > MAX_NARRATION_LEN:
@@ -293,7 +297,10 @@ def _audit_path_arg(arguments: dict[str, Any]) -> Path | None:
         return DEFAULT_AUDIT_LOG
     if not isinstance(raw, str) or not raw.strip() or not raw.strip().endswith(".jsonl"):
         return None
-    return Path(raw.strip()).resolve()
+    path = Path(raw.strip())
+    if path.is_symlink():
+        return None
+    return path.resolve()
 
 
 def _handle_guard_content(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -654,6 +661,8 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         topic = arguments.get("topic")
         if not isinstance(topic, str) or not topic.strip():
             return _err("Invalid arguments: 'topic' must be a non-empty string.")
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in topic):
+            return _err("Invalid topic: must not contain lone surrogate characters.")
         if len(topic.strip()) > MAX_TITLE_LEN:
             return _err(f"Invalid topic: at most {MAX_TITLE_LEN} chars (it becomes the episode title).")
         aspect_ratio = arguments.get("aspect_ratio", "16:9")
@@ -772,7 +781,9 @@ MAX_LINE_BYTES = 4 * 1024 * 1024
 
 def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
     def emit(payload: dict[str, Any]) -> None:
-        output_stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        # ensure_ascii: lone surrogates in caller data can never crash the
+        # stdout encoding; clients parse \uXXXX escapes transparently.
+        output_stream.write(json.dumps(payload, ensure_ascii=True) + "\n")
         output_stream.flush()
 
     while True:
@@ -794,7 +805,7 @@ def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
             continue
         try:
             msg = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             emit({"jsonrpc": "2.0", "id": None,
                   "error": {"code": -32700, "message": f"Parse error: {exc}"}})
             continue
@@ -809,7 +820,7 @@ def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
             continue
         try:
             response = handle_message(msg)
-        except Exception as exc:  # a malformed message must never kill the server
+        except (Exception, RecursionError) as exc:  # never kill the server
             response = {"jsonrpc": "2.0", "id": msg.get("id"),
                         "error": {"code": -32603, "message": f"Internal error: {exc}"}}
         if response is not None:

@@ -68,7 +68,8 @@ def _payload_digest(episode_payload: dict[str, Any] | None) -> str:
 
 def _write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
     try:
         os.write(fd, text.encode("utf-8"))
     finally:
@@ -82,16 +83,23 @@ def _approval_secret(state_dir: Path) -> bytes:
     if env_secret:
         return env_secret.encode("utf-8")
     secret_path = state_dir / ".approval_secret"
+    if secret_path.is_symlink():
+        raise OSError(f"approval secret path is a symlink, refusing: {secret_path}")
     if secret_path.is_file():
         existing = secret_path.read_text(encoding="utf-8").strip()
-        if existing:
+        if len(existing) >= 32:
             return existing.encode("utf-8")
+        # Empty/corrupt secret must never become an empty HMAC key.
+        secret_path.unlink()
     generated = secrets.token_hex(32)
     state_dir.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(str(secret_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:  # another process generated it first
-        return secret_path.read_text(encoding="utf-8").strip().encode("utf-8")
+        existing = secret_path.read_text(encoding="utf-8").strip()
+        if len(existing) < 32:
+            raise OSError("approval secret file is corrupt; remove it and retry")
+        return existing.encode("utf-8")
     try:
         os.write(fd, generated.encode("utf-8"))
     finally:
@@ -240,8 +248,9 @@ def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
         "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         **record,
     }
-    line = json.dumps(entry, ensure_ascii=False) + "\n"
-    fd = os.open(str(audit_log_path), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    line = json.dumps(entry, ensure_ascii=True) + "\n"
+    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(audit_log_path), flags, 0o600)
     try:
         os.write(fd, line.encode("utf-8"))  # single write: no interleaving
     finally:
@@ -301,7 +310,7 @@ def read_publish_audit(
     return records[-limit:]
 
 
-def evaluate_publish_request(
+def _evaluate_publish_request(
     *,
     episode_id: str,
     channel: str,
@@ -337,15 +346,20 @@ def evaluate_publish_request(
 
     artifact_path = Path(artifact_path_raw).resolve()
     artifact_exists = artifact_path.is_file()
-    artifact_bytes = artifact_path.stat().st_size if artifact_exists else 0
-    artifact_sha256 = _sha256_file(artifact_path) if artifact_exists and artifact_bytes else ""
+    artifact_bytes = 0
+    artifact_sha256 = ""
     media_probe: dict[str, Any] | None = None
     if not artifact_exists:
         errors.append(f"artifact not found: {artifact_path}")
     else:
-        media_probe = probe_media(artifact_path, ffprobe_bin=ffprobe_bin)
-        errors.extend(f"media probe: {e}" for e in media_probe["errors"])
-        warnings.extend(f"media probe: {w}" for w in media_probe["warnings"])
+        try:
+            artifact_bytes = artifact_path.stat().st_size
+            artifact_sha256 = _sha256_file(artifact_path) if artifact_bytes else ""
+            media_probe = probe_media(artifact_path, ffprobe_bin=ffprobe_bin)
+            errors.extend(f"media probe: {e}" for e in media_probe["errors"])
+            warnings.extend(f"media probe: {w}" for w in media_probe["warnings"])
+        except OSError as exc:
+            errors.append(f"artifact unreadable: {exc}")
 
     episode_payload: dict[str, Any] | None = None
     guard_report: dict[str, Any] | None = None
@@ -475,7 +489,8 @@ def evaluate_publish_request(
             }
 
     if audit_log_path is not None:
-        append_publish_audit(
+        try:
+            append_publish_audit(
             audit_log_path,
             {
                 "episode_id": episode_id,
@@ -493,4 +508,26 @@ def evaluate_publish_request(
                 "media_probe_degraded": (media_probe or {}).get("degraded"),
             },
         )
+        except OSError as exc:
+        # Never mask the actual outcome (a token may already be consumed).
+            result["audit_error"] = f"failed to append audit log: {exc}"
     return result
+
+
+def evaluate_publish_request(**kwargs: Any) -> dict[str, Any]:
+    """Public entry: approval-state I/O failures fail closed, never crash."""
+    try:
+        return _evaluate_publish_request(**kwargs)
+    except OSError as exc:
+        return {
+            "status": "validation_failed",
+            "requires_approval": True,
+            "approved": bool(kwargs.get("approved", False)),
+            "dry_run": bool(kwargs.get("dry_run", True)),
+            "episode_id": kwargs.get("episode_id"),
+            "channel": kwargs.get("channel"),
+            "errors": [f"approval state error: {exc}"],
+            "error": {"code": "APPROVAL_STATE_ERROR",
+                      "message": f"Approval state I/O failed: {exc}",
+                      "recoverable": True},
+        }
