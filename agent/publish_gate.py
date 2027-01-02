@@ -49,6 +49,7 @@ ALLOWED_CHANNELS: tuple[str, ...] = ("bilibili", "weixin-channels", "xiaohongshu
 EPISODE_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
 DEFAULT_APPROVAL_TTL_SEC = 1800
 SECRET_ENV_VAR = "ZH_TUTORIAL_APPROVAL_SECRET"
+MAX_EPISODE_CONFIG_BYTES = 8 * 1024 * 1024
 
 CHANNEL_ADAPTER_REFS: dict[str, str] = {
     "bilibili": "scripts/channels_ops.py",
@@ -87,6 +88,13 @@ def _write_private(path: Path, text: str) -> None:
 def _approval_secret(state_dir: Path) -> bytes:
     env_secret = os.environ.get(SECRET_ENV_VAR)
     if env_secret:
+        if len(env_secret.strip()) < 32:
+            # Same bar as the secret file: a short env secret would make
+            # approval tokens brute-forceable by anyone who knows the inputs.
+            raise OSError(
+                f"{SECRET_ENV_VAR} is set but shorter than 32 chars; "
+                "refusing to key approval tokens with a weak secret"
+            )
         return env_secret.encode("utf-8")
     secret_path = state_dir / ".approval_secret"
     if secret_path.is_symlink():
@@ -113,6 +121,37 @@ def _approval_secret(state_dir: Path) -> bytes:
     return generated.encode("utf-8")
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return ctypes.windll.kernel32.GetLastError() == 5  # access denied: exists
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True  # unknown: assume alive, never steal on doubt
+    return True
+
+
+def _lock_holder_alive(lock_path: Path) -> bool:
+    try:
+        pid = int(lock_path.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return False
+    return _pid_alive(pid)
+
 @contextlib.contextmanager
 def _state_lock(state_dir: Path, timeout_sec: float = 10.0) -> Iterator[None]:
     """Serialize approval-state read-modify-write so a token cannot be spent twice."""
@@ -126,9 +165,13 @@ def _state_lock(state_dir: Path, timeout_sec: float = 10.0) -> Iterator[None]:
             os.write(fd, str(os.getpid()).encode("ascii"))
             break
         except FileExistsError:
-            # Reclaim a lock abandoned by a crashed process (mtime heuristic).
+            # Reclaim a lock abandoned by a crashed process. Mtime alone is
+            # not enough: a holder paused >60s (SIGSTOP, slow disk) is still
+            # inside its critical section, and stealing its lock would let a
+            # token be spent twice. Only reclaim when the recorded pid is
+            # demonstrably dead (or unreadable).
             with contextlib.suppress(OSError):
-                if time.time() - lock_path.stat().st_mtime > 60:
+                if time.time() - lock_path.stat().st_mtime > 60 and not _lock_holder_alive(lock_path):
                     lock_path.unlink()
                     continue
             if time.monotonic() >= deadline:
@@ -251,8 +294,9 @@ def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
     """Append an audit event to a JSONL ledger. Never write token values here."""
     audit_log_path.parent.mkdir(parents=True, exist_ok=True)
     entry = {
-        "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         **record,
+        # Server timestamp last: a record field must never forge it.
+        "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     line = json.dumps(entry, ensure_ascii=True) + "\n"
     flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -374,6 +418,11 @@ def _evaluate_publish_request(
         cfg_path = Path(episode_config_path_raw).resolve()
         if not cfg_path.is_file():
             errors.append(f"episode_config_path not found: {cfg_path}")
+        elif cfg_path.stat().st_size > MAX_EPISODE_CONFIG_BYTES:
+            errors.append(
+                f"episode_config_path too large: {cfg_path.stat().st_size} bytes "
+                f"(limit {MAX_EPISODE_CONFIG_BYTES})"
+            )
         else:
             try:
                 loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))

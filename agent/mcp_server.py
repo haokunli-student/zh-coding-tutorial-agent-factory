@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from ._console import ensure_utf8_stdio
+except ImportError:  # direct script execution (python agent/mcp_server.py)
+    from _console import ensure_utf8_stdio
+try:
     from .content_guard_adapter import guard_episode_content
 except ImportError:  # direct script execution (python agent/mcp_server.py)
     from content_guard_adapter import guard_episode_content
@@ -742,10 +746,15 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     msg_id = msg.get("id")
     params = msg.get("params")
 
-    if isinstance(method, str) and method.startswith("notifications/"):
-        return None
     if msg_id is None:
-        return None
+        return None  # notification: never respond
+    if isinstance(msg_id, bool) or not isinstance(msg_id, (str, int)):
+        # JSON-RPC ids must be string/number/null; echoing an object/array/
+        # bool/float id back can wedge strict clients.
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: id must be a string or integer"}}
+    if isinstance(method, str) and method.startswith("notifications/"):
+        return None  # never respond, even if a client includes an id
     if not isinstance(method, str):
         return {"jsonrpc": "2.0", "id": msg_id,
                 "error": {"code": -32600, "message": "Invalid Request: method must be a string"}}
@@ -803,6 +812,7 @@ MAX_LINE_BYTES = 4 * 1024 * 1024
 
 
 def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
+    ensure_utf8_stdio()
     def emit(payload: dict[str, Any]) -> None:
         # ensure_ascii: lone surrogates in caller data can never crash the
         # stdout encoding; clients parse \uXXXX escapes transparently.

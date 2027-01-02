@@ -12,6 +12,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+try:
+    from ._console import ensure_utf8_stdio
+except ImportError:  # direct script execution
+    from _console import ensure_utf8_stdio
+
 
 def _make_episode_id(topic: str) -> str:
     clean = topic.strip()
@@ -85,6 +90,7 @@ def build_batch_plan(topics: list[str], aspect_ratio: str = "16:9") -> dict[str,
 
 
 def main() -> None:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Plan one or more coding tutorial episodes for Agent execution.")
     parser.add_argument("--topic", help="Single tutorial topic")
     parser.add_argument("--topics-file", type=Path, help="Optional newline-delimited topics file for batch planning")

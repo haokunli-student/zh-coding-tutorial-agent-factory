@@ -7,6 +7,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+try:
+    from ._console import ensure_utf8_stdio
+except ImportError:  # direct script execution
+    from _console import ensure_utf8_stdio
+
 
 def build_handoff_command(payload: dict[str, Any], factory_root: Path) -> list[str]:
     channel = payload.get("channel", "unknown")
@@ -21,6 +26,7 @@ def build_handoff_command(payload: dict[str, Any], factory_root: Path) -> list[s
 
 
 def main() -> None:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Inspect an approved_handoff payload and print external command.")
     parser.add_argument("--handoff-json", required=True, type=Path, help="Path to publish_channel JSON output")
     parser.add_argument("--factory-root", required=True, type=Path, help="Path to zh-coding-tutorial-factory")

@@ -7,6 +7,7 @@ in `zh-coding-tutorial-factory` as a pure, side-effect-free checker.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -38,9 +39,22 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
 _NON_WORD_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]")
 
 
+# Cyrillic/Greek lookalikes that evade ASCII credential patterns
+# (e.g. "аpi_key" with a Cyrillic а). Mapped before pattern matching.
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x", "у": "y",
+    "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d", "ԝ": "w",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O",
+    "Р": "P", "С": "C", "Т": "T", "Х": "X",
+    "ο": "o", "ν": "v", "ρ": "p", "τ": "t", "χ": "x",
+})
+
+
 def _normalize_for_scan(text: str) -> str:
-    """Strip zero-width/format chars that evade pattern matching."""
-    return _ZERO_WIDTH_RE.sub("", text)
+    """NFKC-fold fullwidth/compatibility forms, strip zero-width/format
+    chars and map homoglyphs so pattern matching cannot be evaded by
+    visually identical spellings (ｓｋ－…, １００％有效, аpi_key)."""
+    return _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text)).translate(_CONFUSABLES)
 
 
 def _squash_for_banned(text: str) -> str:
@@ -53,36 +67,43 @@ ABSOLUTE_PROMISE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
-_MAX_SCAN_DEPTH = 8
-_MAX_SCAN_ITEMS = 2000
-_MAX_SCAN_CHARS = 200_000
+_MAX_SCAN_DEPTH = 32
+_MAX_SCAN_ITEMS = 20_000
+_MAX_SCAN_CHARS = 2_000_000
 
 
-def _collect_text_fields(episode: dict[str, Any]) -> list[tuple[str, str]]:
-    """Every string in the payload, recursively (bounded).
+def _collect_text_fields(episode: dict[str, Any]) -> tuple[list[tuple[str, str]], bool]:
+    """Every string in the payload, recursively (bounded), keys included.
 
-    Secrets hide in extra fields (notes, metadata, section ids), not just
-    title/narration/code, and extra fields flow into render props.
+    Secrets hide in extra fields (notes, metadata, section ids) and in dict
+    keys, not just title/narration/code, and extra fields flow into render
+    props. Returns (items, truncated): when a bound is hit the caller must
+    fail closed, otherwise padding the payload would silently push a secret
+    past the scan budget.
     """
     items: list[tuple[str, str]] = []
     total_chars = 0
+    truncated = False
 
     def walk(value: Any, path: str, depth: int) -> None:
-        nonlocal total_chars
+        nonlocal total_chars, truncated
         if depth > _MAX_SCAN_DEPTH or len(items) >= _MAX_SCAN_ITEMS or total_chars >= _MAX_SCAN_CHARS:
+            truncated = True
             return
         if isinstance(value, str):
             items.append((path, value))
             total_chars += len(value)
         elif isinstance(value, dict):
             for k, v in value.items():
+                if isinstance(k, str):
+                    walk(k, f"{path}.<key>" if path else "<key>", depth + 1)
                 walk(v, f"{path}.{k}" if path else str(k), depth + 1)
         elif isinstance(value, list):
             for idx, v in enumerate(value):
                 walk(v, f"{path}[{idx}]", depth + 1)
 
     walk(episode, "", 0)
-    return items
+    return items, truncated
 
 
 def guard_episode_content(
@@ -141,7 +162,17 @@ def guard_episode_content(
     max_title_len = max(1, min(int(max_title_len), 100_000))
     max_narration_chars = max(1, min(int(max_narration_chars), 1_000_000))
 
-    for field, raw_text in _collect_text_fields(episode):
+    text_fields, scan_truncated = _collect_text_fields(episode)
+    if scan_truncated:
+        violations.append(
+            {
+                "code": "SCAN_TRUNCATED",
+                "field": "episode",
+                "message": "episode payload exceeds content-guard scan bounds "
+                           "(depth/items/chars); refusing to pass unscanned content",
+            }
+        )
+    for field, raw_text in text_fields:
         text = _normalize_for_scan(raw_text)
         if field.endswith(".narration"):
             total_narration_chars += len(text)
