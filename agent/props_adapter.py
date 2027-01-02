@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,16 @@ def build_factory_input_props(
             if not isinstance(sec, dict):
                 continue
             dur = sec.get("duration_sec")
-            duration = float(dur) if isinstance(dur, (int, float)) and not isinstance(dur, bool) else 20.0
+            if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+                try:
+                    duration = float(dur)
+                except OverflowError:
+                    duration = 20.0
+                if not math.isfinite(duration) or duration < 1:
+                    duration = 20.0
+                duration = min(duration, 3600.0)
+            else:
+                duration = 20.0
             total_duration_sec += duration
             sections.append(
                 {
@@ -50,13 +60,18 @@ def build_factory_input_props(
     }
 
 
-def validate_factory_entrypoint(factory_root: Path, entry_point: str) -> list[str]:
-    """Check that the declared Remotion entry point exists inside factory_root."""
+def validate_factory_entrypoint(
+    factory_root: Path, entry_point: str, *, require_exists: bool = True
+) -> list[str]:
+    """Check entry_point stays inside factory_root (and exists, if required)."""
+    errors: list[str] = []
+    if entry_point.startswith("-"):
+        errors.append(f"entry_point must not look like a CLI flag: {entry_point}")
+        return errors
     resolved_root = factory_root.resolve()
     candidate = (resolved_root / entry_point).resolve()
-    errors: list[str] = []
     if candidate != resolved_root and resolved_root not in candidate.parents:
         errors.append(f"entry_point escapes factory_root: {entry_point}")
-    elif not candidate.is_file():
+    elif require_exists and not candidate.is_file():
         errors.append(f"entry_point not found under factory_root: {entry_point}")
     return errors

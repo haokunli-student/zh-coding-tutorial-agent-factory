@@ -14,6 +14,13 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github_pat", re.compile(r"\b(?:ghp|github_pat)_[A-Za-z0-9_]{20,}\b")),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{20,}\b")),
     ("cookie_header", re.compile(r"(?i)\b(?:cookie|sessionid|csrftoken)\s*[:=]\s*[^\s;]{8,}")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("credential_assignment", re.compile(
+        r"(?i)\b(?:api[_-]?key|access[_-]?token|secret|password|passwd|密码)\s*[:=]\s*['\"]?[^\s'\";,]{8,}")),
 )
 
 DEFAULT_BANNED_TERMS: tuple[str, ...] = (
@@ -30,23 +37,35 @@ ABSOLUTE_PROMISE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
-def _collect_text_fields(episode: dict[str, Any]) -> list[tuple[str, str]]:
-    items: list[tuple[str, str]] = []
-    title = episode.get("title")
-    if isinstance(title, str):
-        items.append(("title", title))
+_MAX_SCAN_DEPTH = 8
+_MAX_SCAN_ITEMS = 2000
+_MAX_SCAN_CHARS = 200_000
 
-    sections = episode.get("sections")
-    if isinstance(sections, list):
-        for idx, sec in enumerate(sections):
-            if not isinstance(sec, dict):
-                continue
-            narration = sec.get("narration")
-            if isinstance(narration, str):
-                items.append((f"sections[{idx}].narration", narration))
-            snippet = sec.get("code_snippet")
-            if isinstance(snippet, str):
-                items.append((f"sections[{idx}].code_snippet", snippet))
+
+def _collect_text_fields(episode: dict[str, Any]) -> list[tuple[str, str]]:
+    """Every string in the payload, recursively (bounded).
+
+    Secrets hide in extra fields (notes, metadata, section ids), not just
+    title/narration/code, and extra fields flow into render props.
+    """
+    items: list[tuple[str, str]] = []
+    total_chars = 0
+
+    def walk(value: Any, path: str, depth: int) -> None:
+        nonlocal total_chars
+        if depth > _MAX_SCAN_DEPTH or len(items) >= _MAX_SCAN_ITEMS or total_chars >= _MAX_SCAN_CHARS:
+            return
+        if isinstance(value, str):
+            items.append((path, value))
+            total_chars += len(value)
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, f"{path}.{k}" if path else str(k), depth + 1)
+        elif isinstance(value, list):
+            for idx, v in enumerate(value):
+                walk(v, f"{path}[{idx}]", depth + 1)
+
+    walk(episode, "", 0)
     return items
 
 
@@ -79,6 +98,14 @@ def guard_episode_content(
         }
 
     title = episode.get("title")
+    if isinstance(title, str) and re.search(r"[\x00-\x1f\x7f]", title):
+        warnings.append(
+            {
+                "code": "TITLE_CONTROL_CHARS",
+                "field": "title",
+                "message": "title contains control characters/newlines",
+            }
+        )
     if isinstance(title, str) and len(title.strip()) > max_title_len:
         warnings.append(
             {
@@ -92,7 +119,11 @@ def guard_episode_content(
     section_count = len(sections) if isinstance(sections, list) else 0
     total_narration_chars = 0
 
-    terms = tuple(t.strip() for t in (banned_terms if banned_terms is not None else DEFAULT_BANNED_TERMS) if t and t.strip())
+    # Caller terms extend the defaults; they can never disable them.
+    extra = tuple(t.strip() for t in (banned_terms or ()) if isinstance(t, str) and t.strip())
+    terms = tuple(dict.fromkeys(DEFAULT_BANNED_TERMS + extra))
+    max_title_len = max(1, min(int(max_title_len), 100_000))
+    max_narration_chars = max(1, min(int(max_narration_chars), 1_000_000))
 
     for field, text in _collect_text_fields(episode):
         if field.endswith(".narration"):
@@ -116,8 +147,9 @@ def guard_episode_content(
                     }
                 )
 
+        squashed = re.sub(r"\s+", "", text)
         for term in terms:
-            if term in text:
+            if term in text or re.sub(r"\s+", "", term) in squashed:
                 violations.append(
                     {
                         "code": "BANNED_TERM",
@@ -135,6 +167,22 @@ def guard_episode_content(
                         "message": f"Absolute/unverified claim matched: {pat.pattern}",
                     }
                 )
+
+    # zh-CN episodes whose narration has no Chinese at all are usually
+    # untranslated template placeholders.
+    if episode.get("language") == "zh-CN" and isinstance(sections, list):
+        narrations = [
+            sec["narration"] for sec in sections
+            if isinstance(sec, dict) and isinstance(sec.get("narration"), str) and sec["narration"].strip()
+        ]
+        if narrations and not any("一" <= ch <= "鿿" for n in narrations for ch in n):
+            warnings.append(
+                {
+                    "code": "NARRATION_NOT_CHINESE",
+                    "field": "sections",
+                    "message": "language is zh-CN but no narration contains Chinese characters",
+                }
+            )
 
     passed = len(violations) == 0 and (not strict or len(warnings) == 0)
     return {

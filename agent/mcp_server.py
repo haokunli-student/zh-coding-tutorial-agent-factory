@@ -12,6 +12,7 @@ Exposes:
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any
 from content_guard_adapter import guard_episode_content
 from orchestrator_skeleton import build_episode_plan
 from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, read_publish_audit
+from props_adapter import validate_factory_entrypoint
 from render_runner import RenderRequest, run_render_episode
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -39,8 +41,21 @@ def load_episode_schema() -> dict[str, Any]:
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
+LANGUAGE_PATTERN = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
+SECTION_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
+MAX_TITLE_LEN = 200
+MAX_SECTIONS = 200
+MAX_NARRATION_LEN = 20000
+MAX_CODE_SNIPPET_LEN = 50000
+MAX_DURATION_SEC = 3600
+
+
 def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None) -> list[str]:
-    """Lightweight deterministic validator for EpisodeConfig without external deps."""
+    """Lightweight deterministic validator for EpisodeConfig without external deps.
+
+    Mirrors contracts/episode.schema.json, including bounds the schema cannot
+    express in this subset (finite numbers, duplicate section ids).
+    """
     schema = schema or load_episode_schema()
     errors: list[str] = []
 
@@ -52,16 +67,22 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
             errors.append(f"missing required field: {field}")
 
     episode_id = payload.get("episode_id")
-    if "episode_id" in payload and (not isinstance(episode_id, str) or not episode_id.strip()):
-        errors.append("episode_id must be a non-empty string")
+    if "episode_id" in payload and (
+        not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id)
+    ):
+        errors.append("episode_id must match ^[a-z0-9_-]{1,64}$")
 
     title = payload.get("title")
     if "title" in payload and (not isinstance(title, str) or not title.strip()):
         errors.append("title must be a non-empty string")
+    elif isinstance(title, str) and len(title) > MAX_TITLE_LEN:
+        errors.append(f"title must be at most {MAX_TITLE_LEN} chars")
 
     language = payload.get("language")
-    if "language" in payload and not isinstance(language, str):
-        errors.append("language must be a string")
+    if "language" in payload and (
+        not isinstance(language, str) or not LANGUAGE_PATTERN.match(language)
+    ):
+        errors.append("language must be a language tag like zh-CN")
 
     aspect_ratio = payload.get("aspect_ratio")
     allowed_ratios = schema.get("properties", {}).get("aspect_ratio", {}).get("enum", [])
@@ -79,28 +100,53 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
         if not isinstance(publish_targets, list):
             errors.append("publish_targets must be a list")
         else:
+            seen_targets: set[Any] = set()
             for idx, target in enumerate(publish_targets):
                 if allowed_targets and target not in allowed_targets:
                     errors.append(f"publish_targets[{idx}] must be one of {allowed_targets}")
+                elif target in seen_targets:
+                    errors.append(f"publish_targets[{idx}] duplicates an earlier target")
+                seen_targets.add(target) if isinstance(target, str) else None
 
     sections = payload.get("sections")
     if "sections" in payload:
         if not isinstance(sections, list) or len(sections) == 0:
             errors.append("sections must be a non-empty list")
+        elif len(sections) > MAX_SECTIONS:
+            errors.append(f"sections must contain at most {MAX_SECTIONS} items")
         else:
+            seen_ids: set[str] = set()
             for idx, sec in enumerate(sections):
                 if not isinstance(sec, dict):
                     errors.append(f"sections[{idx}] must be an object")
                     continue
-                for req in ("id", "narration"):
-                    if not isinstance(sec.get(req), str) or not sec[req].strip():
-                        errors.append(f"sections[{idx}].{req} must be a non-empty string")
-                if "code_snippet" in sec and sec["code_snippet"] is not None and not isinstance(sec["code_snippet"], str):
-                    errors.append(f"sections[{idx}].code_snippet must be a string")
+                sec_id = sec.get("id")
+                if not isinstance(sec_id, str) or not SECTION_ID_PATTERN.match(sec_id):
+                    errors.append(f"sections[{idx}].id must match ^[a-z0-9_-]{{1,64}}$")
+                elif sec_id in seen_ids:
+                    errors.append(f"sections[{idx}].id duplicates an earlier section id")
+                else:
+                    seen_ids.add(sec_id)
+                narration = sec.get("narration")
+                if not isinstance(narration, str) or not narration.strip():
+                    errors.append(f"sections[{idx}].narration must be a non-empty string")
+                elif len(narration) > MAX_NARRATION_LEN:
+                    errors.append(f"sections[{idx}].narration must be at most {MAX_NARRATION_LEN} chars")
+                if "code_snippet" in sec and sec["code_snippet"] is not None:
+                    if not isinstance(sec["code_snippet"], str):
+                        errors.append(f"sections[{idx}].code_snippet must be a string")
+                    elif len(sec["code_snippet"]) > MAX_CODE_SNIPPET_LEN:
+                        errors.append(f"sections[{idx}].code_snippet must be at most {MAX_CODE_SNIPPET_LEN} chars")
                 if "duration_sec" in sec and sec["duration_sec"] is not None:
                     dur = sec["duration_sec"]
-                    if not isinstance(dur, (int, float)) or isinstance(dur, bool) or dur < 1:
-                        errors.append(f"sections[{idx}].duration_sec must be a number >= 1")
+                    if (
+                        isinstance(dur, bool)
+                        or not isinstance(dur, (int, float))
+                        or (isinstance(dur, float) and not math.isfinite(dur))
+                        or dur < 1
+                        or dur > MAX_DURATION_SEC
+                    ):
+                        errors.append(f"sections[{idx}].duration_sec must be a finite number in [1, {MAX_DURATION_SEC}]")
 
     return errors
 
@@ -223,14 +269,45 @@ def tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
-def _handle_guard_content(arguments: dict[str, Any]) -> dict[str, Any]:
-    if "episode" not in arguments:
-        return {
-            "isError": True,
-            "content": [{"type": "text", "text": "Invalid arguments: 'episode' is required."}],
-        }
+def _err(message: str) -> dict[str, Any]:
+    return {"isError": True, "content": [{"type": "text", "text": message}]}
 
-    strict = bool(arguments.get("strict", False))
+
+def _check_unknown_args(name: str, arguments: dict[str, Any], allowed: set[str]) -> dict[str, Any] | None:
+    unknown = sorted(set(arguments) - allowed)
+    if unknown:
+        return _err(f"Invalid arguments for {name}: unknown field(s) {unknown}.")
+    return None
+
+
+def _bool_arg(arguments: dict[str, Any], key: str, default: bool) -> bool | None:
+    """Strict boolean: 'false'/0/1 are rejected, never truthiness-coerced."""
+    value = arguments.get(key, default)
+    return value if isinstance(value, bool) else None
+
+
+def _audit_path_arg(arguments: dict[str, Any]) -> Path | None:
+    """Audit log path; must end in .jsonl so it cannot append into other files."""
+    raw = arguments.get("audit_log_path")
+    if raw is None:
+        return DEFAULT_AUDIT_LOG
+    if not isinstance(raw, str) or not raw.strip() or not raw.strip().endswith(".jsonl"):
+        return None
+    return Path(raw.strip()).resolve()
+
+
+def _handle_guard_content(arguments: dict[str, Any]) -> dict[str, Any]:
+    unknown = _check_unknown_args(
+        "guard_content", arguments,
+        {"episode", "strict", "max_title_len", "max_narration_chars", "banned_terms"})
+    if unknown:
+        return unknown
+    if "episode" not in arguments:
+        return _err("Invalid arguments: 'episode' is required.")
+
+    strict = _bool_arg(arguments, "strict", False)
+    if strict is None:
+        return _err("Invalid strict: expected a boolean.")
     max_title_len = arguments.get("max_title_len", 80)
     if isinstance(max_title_len, bool) or not isinstance(max_title_len, int) or not (10 <= max_title_len <= 500):
         return {"isError": True, "content": [{"type": "text", "text": "Invalid max_title_len: expected integer in [10, 500]."}]}
@@ -260,6 +337,20 @@ def _handle_guard_content(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
+    unknown = _check_unknown_args(
+        "publish_channel", arguments,
+        {"episode_id", "channel", "artifact_path", "episode_config_path", "audit_log_path",
+         "dry_run", "approved", "approval_token", "guard_strict", "reveal_token",
+         "allow_unguarded", "approval_ttl_sec"})
+    if unknown:
+        return unknown
+    bools: dict[str, bool] = {}
+    for key, default in (("dry_run", True), ("approved", False), ("guard_strict", False),
+                         ("reveal_token", False), ("allow_unguarded", False)):
+        value = _bool_arg(arguments, key, default)
+        if value is None:
+            return _err(f"Invalid {key}: expected a boolean.")
+        bools[key] = value
     episode_id = arguments.get("episode_id")
     channel = arguments.get("channel")
     artifact_path = arguments.get("artifact_path")
@@ -294,8 +385,9 @@ def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
             "content": [{"type": "text", "text": "Invalid approval_token: expected a string."}],
         }
 
-    audit_raw = arguments.get("audit_log_path")
-    audit_path = Path(audit_raw).resolve() if isinstance(audit_raw, str) and audit_raw.strip() else DEFAULT_AUDIT_LOG
+    audit_path = _audit_path_arg(arguments)
+    if audit_path is None:
+        return _err("Invalid audit_log_path: expected a path ending in .jsonl.")
 
     approval_ttl_sec = arguments.get("approval_ttl_sec", 1800)
     if isinstance(approval_ttl_sec, bool) or not isinstance(approval_ttl_sec, int) or not (60 <= approval_ttl_sec <= 86400):
@@ -305,14 +397,14 @@ def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
         episode_id=episode_id,
         channel=channel,
         artifact_path_raw=artifact_path.strip(),
-        dry_run=bool(arguments.get("dry_run", True)),
-        approved=bool(arguments.get("approved", False)),
+        dry_run=bools["dry_run"],
+        approved=bools["approved"],
         approval_token=approval_token,
         episode_config_path_raw=episode_config_path.strip() if isinstance(episode_config_path, str) else None,
-        guard_strict=bool(arguments.get("guard_strict", False)),
+        guard_strict=bools["guard_strict"],
         audit_log_path=audit_path,
-        reveal_token=bool(arguments.get("reveal_token", False)),
-        allow_unguarded=bool(arguments.get("allow_unguarded", False)),
+        reveal_token=bools["reveal_token"],
+        allow_unguarded=bools["allow_unguarded"],
         approval_ttl_sec=approval_ttl_sec,
     )
     is_error = report["status"] in {
@@ -327,14 +419,24 @@ def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_get_publish_readback(arguments: dict[str, Any]) -> dict[str, Any]:
+    unknown = _check_unknown_args(
+        "get_publish_readback", arguments,
+        {"episode_id", "channel", "audit_log_path", "limit"})
+    if unknown:
+        return unknown
     episode_id = arguments.get("episode_id")
+    if episode_id is not None and (not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id)):
+        return _err("Invalid episode_id: must match ^[a-z0-9_-]{1,64}$.")
     channel = arguments.get("channel")
+    if channel is not None and channel not in ALLOWED_CHANNELS:
+        return _err(f"Invalid channel: expected one of {list(ALLOWED_CHANNELS)}.")
     limit = arguments.get("limit", 50)
     if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
         return {"isError": True, "content": [{"type": "text", "text": "Invalid limit: expected integer in [1, 500]."}]}
 
-    audit_raw = arguments.get("audit_log_path")
-    audit_path = Path(audit_raw).resolve() if isinstance(audit_raw, str) and audit_raw.strip() else DEFAULT_AUDIT_LOG
+    audit_path = _audit_path_arg(arguments)
+    if audit_path is None:
+        return _err("Invalid audit_log_path: expected a path ending in .jsonl.")
 
     records = read_publish_audit(
         audit_path,
@@ -353,7 +455,25 @@ def _handle_get_publish_readback(arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+COMPOSITION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
 def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
+    unknown = _check_unknown_args(
+        "render_episode", arguments,
+        {"episode_id", "episode_config_path", "factory_root", "output_root", "aspect_ratio",
+         "resolution", "fps", "dry_run", "overwrite", "guard_strict", "skip_guard",
+         "require_entrypoint", "keep_succeeded", "keep_failed", "keep_dry_run",
+         "timeout_sec", "stall_timeout_sec", "backend", "entry_point", "composition_id",
+         "remotion_concurrency"})
+    if unknown:
+        return unknown
+    bools: dict[str, bool] = {}
+    for key in ("dry_run", "overwrite", "guard_strict", "skip_guard", "require_entrypoint"):
+        value = _bool_arg(arguments, key, False)
+        if value is None:
+            return _err(f"Invalid {key}: expected a boolean.")
+        bools[key] = value
     episode_id = arguments.get("episode_id")
     if not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id):
         return {
@@ -408,8 +528,13 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
         }
 
-    skip_guard = bool(arguments.get("skip_guard", False))
-    guard_strict = bool(arguments.get("guard_strict", False))
+    if isinstance(episode_payload, dict) and episode_payload.get("episode_id") != episode_id:
+        return _err(
+            f"episode_config episode_id {episode_payload.get('episode_id')!r} does not "
+            f"match render episode_id {episode_id!r}.")
+
+    skip_guard = bools["skip_guard"]
+    guard_strict = bools["guard_strict"]
     if not skip_guard:
         guard_report = guard_episode_content(episode_payload, strict=guard_strict)
         if not guard_report["passed"]:
@@ -438,7 +563,7 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         return {"isError": True, "content": [{"type": "text", "text": f"Invalid resolution: {resolution}"}]}
 
     fps = arguments.get("fps", 30)
-    if isinstance(fps, bool) or fps not in {24, 30, 60}:
+    if isinstance(fps, bool) or not isinstance(fps, int) or fps not in {24, 30, 60}:
         return {"isError": True, "content": [{"type": "text", "text": f"Invalid fps: {fps}"}]}
 
     timeout_sec = arguments.get("timeout_sec", 900)
@@ -458,8 +583,8 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
         return {"isError": True, "content": [{"type": "text", "text": "Invalid entry_point: expected a non-empty string."}]}
 
     composition_id = arguments.get("composition_id", "TutorialEpisode")
-    if not isinstance(composition_id, str) or not composition_id.strip():
-        return {"isError": True, "content": [{"type": "text", "text": "Invalid composition_id: expected a non-empty string."}]}
+    if not isinstance(composition_id, str) or not COMPOSITION_ID_PATTERN.match(composition_id.strip()):
+        return _err("Invalid composition_id: must match ^[A-Za-z0-9_-]{1,128}$ (no CLI-flag-like values).")
 
     remotion_concurrency = arguments.get("remotion_concurrency")
     if remotion_concurrency is not None:
@@ -478,10 +603,18 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
     if isinstance(keep_dry_run, bool) or not isinstance(keep_dry_run, int) or not (0 <= keep_dry_run <= 50):
         return {"isError": True, "content": [{"type": "text", "text": "Invalid keep_dry_run: expected integer in [0, 50]."}]}
 
-    output_root = Path(arguments.get("output_root", "artifacts/renders"))
-    dry_run = bool(arguments.get("dry_run", False))
-    overwrite = bool(arguments.get("overwrite", False))
-    require_entrypoint = bool(arguments.get("require_entrypoint", False))
+    output_root_raw = arguments.get("output_root", "artifacts/renders")
+    if not isinstance(output_root_raw, str) or not output_root_raw.strip():
+        return _err("Invalid output_root: expected a non-empty string.")
+    output_root = Path(output_root_raw)
+    dry_run = bools["dry_run"]
+    overwrite = bools["overwrite"]
+    require_entrypoint = bools["require_entrypoint"]
+    # Entrypoint containment is always enforced; existence only on request.
+    entry_errors = validate_factory_entrypoint(
+        factory_root, entry_point.strip(), require_exists=require_entrypoint)
+    if entry_errors:
+        return _err("; ".join(entry_errors))
 
     req = RenderRequest(
         episode_id=episode_id,
@@ -515,24 +648,23 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "plan_episode":
+        unknown = _check_unknown_args("plan_episode", arguments, {"topic", "aspect_ratio"})
+        if unknown:
+            return unknown
         topic = arguments.get("topic")
         if not isinstance(topic, str) or not topic.strip():
-            return {
-                "isError": True,
-                "content": [{"type": "text", "text": "Invalid arguments: 'topic' must be a non-empty string."}],
-            }
+            return _err("Invalid arguments: 'topic' must be a non-empty string.")
+        if len(topic.strip()) > MAX_TITLE_LEN:
+            return _err(f"Invalid topic: at most {MAX_TITLE_LEN} chars (it becomes the episode title).")
         aspect_ratio = arguments.get("aspect_ratio", "16:9")
-        allowed = {"16:9", "9:16", "3:4"}
-        if aspect_ratio not in allowed:
-            return {
-                "isError": True,
-                "content": [{"type": "text", "text": f"Invalid aspect_ratio: {aspect_ratio}"}],
-            }
+        if aspect_ratio not in {"16:9", "9:16", "3:4"}:
+            return _err(f"Invalid aspect_ratio: {aspect_ratio}")
         plan = build_episode_plan(topic=topic, aspect_ratio=aspect_ratio)
         schema_errors = validate_episode_payload(plan)
         result = {
             "valid": len(schema_errors) == 0,
             "schema_errors": schema_errors,
+            "guard_report": guard_episode_content(plan),
             "episode": plan,
         }
         return {
@@ -541,6 +673,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         }
 
     if name == "validate_episode_schema":
+        unknown = _check_unknown_args("validate_episode_schema", arguments, {"episode"})
+        if unknown:
+            return unknown
         episode = arguments.get("episode")
         errors = validate_episode_payload(episode)
         result = {
@@ -573,15 +708,22 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     method = msg.get("method")
     msg_id = msg.get("id")
+    params = msg.get("params")
 
-    if method == "notifications/initialized":
+    if isinstance(method, str) and method.startswith("notifications/"):
         return None
-
     if msg_id is None:
         return None
+    if not isinstance(method, str):
+        return {"jsonrpc": "2.0", "id": msg_id,
+                "error": {"code": -32600, "message": "Invalid Request: method must be a string"}}
+    if params is not None and not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: params must be an object"}}
+    params = params or {}
 
     if method == "initialize":
-        requested_version = (msg.get("params") or {}).get("protocolVersion")
+        requested_version = params.get("protocolVersion")
         version = (
             requested_version
             if requested_version in SUPPORTED_PROTOCOL_VERSIONS
@@ -604,14 +746,13 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tool_definitions()}}
 
     if method == "tools/call":
-        params = msg.get("params") or {}
         name = params.get("name", "")
         arguments = params.get("arguments") or {}
-        if not isinstance(arguments, dict):
+        if not isinstance(name, str) or not isinstance(arguments, dict):
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
-                "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
+                "error": {"code": -32602, "message": "Invalid params: name must be a string and arguments an object"},
             }
         try:
             result = call_tool(name=name, arguments=arguments)
@@ -626,29 +767,53 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+MAX_LINE_BYTES = 4 * 1024 * 1024
+
+
 def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
-    for line in input_stream:
+    def emit(payload: dict[str, Any]) -> None:
+        output_stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        output_stream.flush()
+
+    while True:
+        line = input_stream.readline(MAX_LINE_BYTES + 1)
+        if not line:
+            return
+        if len(line) > MAX_LINE_BYTES and not line.endswith("\n"):
+            # Oversized line: drain the rest, report, keep serving.
+            while True:
+                chunk = input_stream.readline(MAX_LINE_BYTES + 1)
+                if not chunk or chunk.endswith("\n"):
+                    break
+            emit({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32600,
+                            "message": f"Invalid Request: line exceeds {MAX_LINE_BYTES} bytes"}})
+            continue
         raw = line.strip()
         if not raw:
             continue
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError as exc:
-            err_resp = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-            output_stream.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
-            output_stream.flush()
+            emit({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32700, "message": f"Parse error: {exc}"}})
             continue
-
+        if isinstance(msg, list):
+            emit({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32600,
+                            "message": "Invalid Request: batch requests are not supported"}})
+            continue
         if not isinstance(msg, dict):
+            emit({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32600, "message": "Invalid Request: expected a JSON object"}})
             continue
-        response = handle_message(msg)
+        try:
+            response = handle_message(msg)
+        except Exception as exc:  # a malformed message must never kill the server
+            response = {"jsonrpc": "2.0", "id": msg.get("id"),
+                        "error": {"code": -32603, "message": f"Internal error: {exc}"}}
         if response is not None:
-            output_stream.write(json.dumps(response, ensure_ascii=False) + "\n")
-            output_stream.flush()
+            emit(response)
 
 
 if __name__ == "__main__":
