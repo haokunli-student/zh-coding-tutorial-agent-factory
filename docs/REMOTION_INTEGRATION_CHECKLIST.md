@@ -39,4 +39,4 @@ Use this guide when switching `render_episode` from `backend="placeholder"` to `
 | `RENDER_STALLED` | No stdout/stderr bytes for `stall_timeout_sec` | Inspect `<run_id>.failed/render.log` for Chromium launch hang. |
 | `RENDER_LOCK_TIMEOUT` | Another render holds `.render.lock` | Wait for active render; remove stale `.render.lock` only after confirming no PID is alive. |
 | `CONTENT_GUARD_FAILED` | Secret pattern or banned term in copy | Clean text via `guard_content` report, or pass `skip_guard: true` only when reviewed. |
-| `APPROVAL_TOKEN_MISMATCH` | Artifact or episode config changed after dry-run | Re-run `publish_channel` with `dry_run: true` and review the new `expected_approval_token`. |
+| `APPROVAL_TOKEN_MISMATCH` | Artifact or episode config changed after dry-run | Re-run `publish_channel` with `dry_run: true` and read the new token from `token_file`. |

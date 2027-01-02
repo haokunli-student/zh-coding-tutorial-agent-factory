@@ -103,7 +103,7 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
 
     aspect_ratio = payload.get("aspect_ratio")
     allowed_ratios = schema.get("properties", {}).get("aspect_ratio", {}).get("enum", [])
-    if aspect_ratio is not None and allowed_ratios and aspect_ratio not in allowed_ratios:
+    if "aspect_ratio" in payload and allowed_ratios and aspect_ratio not in allowed_ratios:
         errors.append(f"aspect_ratio must be one of {allowed_ratios}")
 
     publish_targets = payload.get("publish_targets")
@@ -113,7 +113,7 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
         .get("items", {})
         .get("enum", [])
     )
-    if publish_targets is not None:
+    if "publish_targets" in payload:
         if not isinstance(publish_targets, list):
             errors.append("publish_targets must be a list")
         else:
@@ -151,12 +151,12 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
                     errors.append(f"sections[{idx}].narration must be a non-empty string")
                 elif len(narration) > MAX_NARRATION_LEN:
                     errors.append(f"sections[{idx}].narration must be at most {MAX_NARRATION_LEN} chars")
-                if "code_snippet" in sec and sec["code_snippet"] is not None:
+                if "code_snippet" in sec:
                     if not isinstance(sec["code_snippet"], str):
                         errors.append(f"sections[{idx}].code_snippet must be a string")
                     elif len(sec["code_snippet"]) > MAX_CODE_SNIPPET_LEN:
                         errors.append(f"sections[{idx}].code_snippet must be at most {MAX_CODE_SNIPPET_LEN} chars")
-                if "duration_sec" in sec and sec["duration_sec"] is not None:
+                if "duration_sec" in sec:
                     dur = sec["duration_sec"]
                     if (
                         isinstance(dur, bool)
