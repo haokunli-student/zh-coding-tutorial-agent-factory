@@ -15,7 +15,8 @@ except ImportError:  # direct script execution
 
 def build_handoff_command(payload: dict[str, Any], factory_root: Path) -> list[str]:
     channel = payload.get("channel", "unknown")
-    artifact_path = (payload.get("artifacts") or {}).get("path", "")
+    artifacts = payload.get("artifacts")
+    artifact_path = artifacts.get("path", "") if isinstance(artifacts, dict) else ""
     # Never print the approval token: it is single-use and already consumed
     # by the time a handoff payload exists; echoing it only leaks it to logs.
     return [
@@ -34,6 +35,8 @@ def main() -> None:
     args = parser.parse_args()
 
     payload = json.loads(args.handoff_json.read_text(encoding="utf-8-sig"))
+    if not isinstance(payload, dict):
+        raise SystemExit("Refusing handoff: payload must be a JSON object")
     if payload.get("status") != "approved_handoff":
         raise SystemExit(f"Refusing handoff: expected status 'approved_handoff', got {payload.get('status')!r}")
 

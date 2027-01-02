@@ -25,6 +25,8 @@ Approval model (tightened in RSI round 1):
 from __future__ import annotations
 
 import contextlib
+import math
+import stat
 import hashlib
 import hmac
 import json
@@ -47,6 +49,22 @@ except ImportError:  # direct script execution (python agent/mcp_server.py)
 
 ALLOWED_CHANNELS: tuple[str, ...] = ("bilibili", "weixin-channels", "xiaohongshu")
 EPISODE_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,64}$")
+# Windows reserved device names: pattern-valid ids like "con"/"nul"/"com1"
+# cannot be directories on the operator's Windows machine, so render/publish
+# would fail deep inside mkdir instead of at validation time.
+WINDOWS_RESERVED_IDS = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(10)}
+    | {f"lpt{i}" for i in range(10)}
+)
+
+
+def is_valid_episode_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(EPISODE_ID_PATTERN.match(value))
+        and value not in WINDOWS_RESERVED_IDS
+    )
 DEFAULT_APPROVAL_TTL_SEC = 1800
 SECRET_ENV_VAR = "ZH_TUTORIAL_APPROVAL_SECRET"
 MAX_EPISODE_CONFIG_BYTES = 8 * 1024 * 1024
@@ -99,7 +117,12 @@ def _approval_secret(state_dir: Path) -> bytes:
     secret_path = state_dir / ".approval_secret"
     if secret_path.is_symlink():
         raise OSError(f"approval secret path is a symlink, refusing: {secret_path}")
+    if secret_path.exists() and not stat.S_ISREG(secret_path.stat().st_mode):
+        # Directory/FIFO/device: reading would crash or block forever.
+        raise OSError(f"approval secret path is not a regular file, refusing: {secret_path}")
     if secret_path.is_file():
+        with contextlib.suppress(OSError):
+            os.chmod(secret_path, 0o600)  # tighten pre-existing loose perms
         existing = secret_path.read_text(encoding="utf-8").strip()
         if len(existing) >= 32:
             return existing.encode("utf-8")
@@ -122,7 +145,9 @@ def _approval_secret(state_dir: Path) -> bytes:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    # Corrupt lock files can carry absurd pids; os.kill/OpenProcess would
+    # raise OverflowError on them and crash the lock-reclaim path.
+    if pid <= 0 or pid > 2**31 - 1:
         return False
     if pid == os.getpid():
         return True
@@ -201,10 +226,21 @@ def _load_approvals(state_dir: Path) -> dict[str, Any]:
 def _save_approvals(state_dir: Path, approvals: dict[str, Any], now_epoch: float | None = None) -> None:
     # Prune long-dead records so the state file stays bounded.
     cutoff = (time.time() if now_epoch is None else now_epoch) - 7 * 24 * 3600
-    approvals = {
-        k: v for k, v in approvals.items()
-        if not isinstance(v, dict) or v.get("expires_at_epoch", 0) > cutoff
-    }
+
+    def _keep(record: Any) -> bool:
+        if not isinstance(record, dict):
+            return False
+        expires = record.get("expires_at_epoch", 0)
+        # Corrupt/hand-edited state must never crash the gate: records with
+        # a non-numeric or non-finite expiry are dead weight, drop them.
+        return (
+            isinstance(expires, (int, float))
+            and not isinstance(expires, bool)
+            and math.isfinite(expires)
+            and expires > cutoff
+        )
+
+    approvals = {k: v for k, v in approvals.items() if _keep(v)}
     tmp = state_dir / f".approvals.{os.getpid()}.tmp"
     _write_private(tmp, json.dumps(approvals, ensure_ascii=False, indent=2) + "\n")
     tmp.replace(state_dir / "approvals.json")
@@ -273,7 +309,13 @@ def _consume_approval(
             return "mismatch", None
         if match.get("used_at_epoch") is not None:
             return "replayed", match_id
-        if now_epoch > float(match.get("expires_at_epoch", 0)):
+        expires = match.get("expires_at_epoch", 0)
+        if (
+            isinstance(expires, bool)
+            or not isinstance(expires, (int, float))
+            or not math.isfinite(expires)
+            or now_epoch > float(expires)
+        ):
             return "expired", match_id
         if (
             match.get("episode_id") != episode_id
@@ -293,6 +335,9 @@ def _consume_approval(
 def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
     """Append an audit event to a JSONL ledger. Never write token values here."""
     audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+    if audit_log_path.exists() and not stat.S_ISREG(audit_log_path.stat().st_mode):
+        # FIFO/device would block the append (and the whole publish) forever.
+        raise OSError(f"audit log path is not a regular file, refusing: {audit_log_path}")
     entry = {
         **record,
         # Server timestamp last: a record field must never forge it.
@@ -302,6 +347,8 @@ def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
     flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(audit_log_path), flags, 0o600)
     try:
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)  # tighten pre-existing loose perms
         os.write(fd, line.encode("utf-8"))  # single write: no interleaving
     finally:
         os.close(fd)
@@ -332,6 +379,8 @@ def read_publish_audit(
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     """Read recent publish audit records from JSONL ledger (tokens redacted)."""
+    if limit <= 0:
+        return []  # records[-0:] would silently return everything
     if not audit_log_path.is_file():
         return []
     # Bounded tail read: audit logs can grow; never load the whole file.
@@ -389,8 +438,11 @@ def _evaluate_publish_request(
 
     errors: list[str] = []
     warnings: list[str] = []
-    if not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id):
-        errors.append("episode_id must match ^[a-z0-9_-]{1,64}$")
+    if not is_valid_episode_id(episode_id):
+        errors.append(
+            "episode_id must match ^[a-z0-9_-]{1,64}$ and not be a Windows "
+            "reserved device name (con/prn/aux/nul/com0-9/lpt0-9)"
+        )
     if not isinstance(channel, str) or channel not in ALLOWED_CHANNELS:
         errors.append(f"channel must be one of {list(ALLOWED_CHANNELS)}")
 

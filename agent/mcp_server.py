@@ -31,9 +31,9 @@ try:
 except ImportError:  # direct script execution (python agent/mcp_server.py)
     from orchestrator_skeleton import build_episode_plan
 try:
-    from .publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, read_publish_audit
+    from .publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, is_valid_episode_id, read_publish_audit
 except ImportError:  # direct script execution (python agent/mcp_server.py)
-    from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, read_publish_audit
+    from publish_gate import ALLOWED_CHANNELS, evaluate_publish_request, is_valid_episode_id, read_publish_audit
 try:
     from .props_adapter import validate_factory_entrypoint
 except ImportError:  # direct script execution (python agent/mcp_server.py)
@@ -86,10 +86,11 @@ def validate_episode_payload(payload: Any, schema: dict[str, Any] | None = None)
             errors.append(f"missing required field: {field}")
 
     episode_id = payload.get("episode_id")
-    if "episode_id" in payload and (
-        not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id)
-    ):
-        errors.append("episode_id must match ^[a-z0-9_-]{1,64}$")
+    if "episode_id" in payload and not is_valid_episode_id(episode_id):
+        errors.append(
+            "episode_id must match ^[a-z0-9_-]{1,64}$ and not be a Windows "
+            "reserved device name (con/prn/aux/nul/com0-9/lpt0-9)"
+        )
 
     title = payload.get("title")
     if isinstance(title, str) and any(0xD800 <= ord(ch) <= 0xDFFF for ch in title):
@@ -383,7 +384,7 @@ def _handle_publish_channel(arguments: dict[str, Any]) -> dict[str, Any]:
     channel = arguments.get("channel")
     artifact_path = arguments.get("artifact_path")
 
-    if not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id):
+    if not is_valid_episode_id(episode_id):
         return {
             "isError": True,
             "content": [{"type": "text", "text": "Invalid arguments: 'episode_id' must match ^[a-z0-9_-]{1,64}$."}],
@@ -453,7 +454,7 @@ def _handle_get_publish_readback(arguments: dict[str, Any]) -> dict[str, Any]:
     if unknown:
         return unknown
     episode_id = arguments.get("episode_id")
-    if episode_id is not None and (not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id)):
+    if episode_id is not None and not is_valid_episode_id(episode_id):
         return _err("Invalid episode_id: must match ^[a-z0-9_-]{1,64}$.")
     channel = arguments.get("channel")
     if channel is not None and channel not in ALLOWED_CHANNELS:
@@ -503,7 +504,7 @@ def _handle_render_episode(arguments: dict[str, Any]) -> dict[str, Any]:
             return _err(f"Invalid {key}: expected a boolean.")
         bools[key] = value
     episode_id = arguments.get("episode_id")
-    if not isinstance(episode_id, str) or not EPISODE_ID_PATTERN.match(episode_id):
+    if not is_valid_episode_id(episode_id):
         return {
             "isError": True,
             "content": [{"type": "text", "text": "Invalid arguments: 'episode_id' must match ^[a-z0-9_-]{1,64}$."}],
@@ -813,11 +814,15 @@ MAX_LINE_BYTES = 4 * 1024 * 1024
 
 def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
     ensure_utf8_stdio()
-    def emit(payload: dict[str, Any]) -> None:
+    def emit(payload: dict[str, Any]) -> bool:
         # ensure_ascii: lone surrogates in caller data can never crash the
         # stdout encoding; clients parse \uXXXX escapes transparently.
-        output_stream.write(json.dumps(payload, ensure_ascii=True) + "\n")
-        output_stream.flush()
+        try:
+            output_stream.write(json.dumps(payload, ensure_ascii=True) + "\n")
+            output_stream.flush()
+        except (BrokenPipeError, OSError):
+            return False  # client went away; exit quietly, no traceback
+        return True
 
     while True:
         line = input_stream.readline(MAX_LINE_BYTES + 1)
@@ -829,9 +834,10 @@ def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
                 chunk = input_stream.readline(MAX_LINE_BYTES + 1)
                 if not chunk or chunk.endswith("\n"):
                     break
-            emit({"jsonrpc": "2.0", "id": None,
-                  "error": {"code": -32600,
-                            "message": f"Invalid Request: line exceeds {MAX_LINE_BYTES} bytes"}})
+            if not emit({"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32600,
+                                   "message": f"Invalid Request: line exceeds {MAX_LINE_BYTES} bytes"}}):
+                return
             continue
         raw = line.strip()
         if not raw:
@@ -839,25 +845,28 @@ def serve_stdio(input_stream=sys.stdin, output_stream=sys.stdout) -> None:
         try:
             msg = json.loads(raw)
         except (json.JSONDecodeError, RecursionError) as exc:
-            emit({"jsonrpc": "2.0", "id": None,
-                  "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+            if not emit({"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32700, "message": f"Parse error: {exc}"}}):
+                return
             continue
         if isinstance(msg, list):
-            emit({"jsonrpc": "2.0", "id": None,
-                  "error": {"code": -32600,
-                            "message": "Invalid Request: batch requests are not supported"}})
+            if not emit({"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32600,
+                                   "message": "Invalid Request: batch requests are not supported"}}):
+                return
             continue
         if not isinstance(msg, dict):
-            emit({"jsonrpc": "2.0", "id": None,
-                  "error": {"code": -32600, "message": "Invalid Request: expected a JSON object"}})
+            if not emit({"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32600, "message": "Invalid Request: expected a JSON object"}}):
+                return
             continue
         try:
             response = handle_message(msg)
         except (Exception, RecursionError) as exc:  # never kill the server
             response = {"jsonrpc": "2.0", "id": msg.get("id"),
                         "error": {"code": -32603, "message": f"Internal error: {exc}"}}
-        if response is not None:
-            emit(response)
+        if response is not None and not emit(response):
+            return
 
 
 if __name__ == "__main__":

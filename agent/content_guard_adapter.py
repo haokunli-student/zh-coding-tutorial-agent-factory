@@ -135,12 +135,12 @@ def guard_episode_content(
         }
 
     title = episode.get("title")
-    if isinstance(title, str) and re.search(r"[\x00-\x1f\x7f]", title):
+    if isinstance(title, str) and re.search(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]", title):
         warnings.append(
             {
                 "code": "TITLE_CONTROL_CHARS",
                 "field": "title",
-                "message": "title contains control characters/newlines",
+                "message": "title contains control/bidi/zero-width characters",
             }
         )
     if isinstance(title, str) and len(title.strip()) > max_title_len:

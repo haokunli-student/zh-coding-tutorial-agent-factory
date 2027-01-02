@@ -155,7 +155,9 @@ def _resolve_within(base: Path, candidate: Path) -> Path:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    # Corrupt lock files can carry absurd pids; os.kill/OpenProcess would
+    # raise OverflowError on them and crash the lock-reclaim path.
+    if pid <= 0 or pid > 2**31 - 1:
         return False
     if os.name == "nt":
         import ctypes
