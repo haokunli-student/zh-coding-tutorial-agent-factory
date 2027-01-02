@@ -1,5 +1,9 @@
 # zh-coding-tutorial-agent-factory
 
+[![CI](https://github.com/haokunli-student/zh-coding-tutorial-agent-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/haokunli-student/zh-coding-tutorial-agent-factory/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-148%20automated-brightgreen.svg)](tests/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Agent-native Chinese coding tutorial factory derived from [`haokunli-student/zh-coding-tutorial-factory`](https://github.com/haokunli-student/zh-coding-tutorial-factory).
 
 It separates **Agent orchestration & tool contracts** from **Remotion/React rendering** and **channel publishing adapters**, so LLM agents or MCP clients can plan episodes, validate safety/quality guards, render 1080p videos (with source-aware idempotency, process-group timeouts, and atomic staging), probe media before publishing, and gate publishing behind explicit human approval tokens.
@@ -36,7 +40,7 @@ Topic / Brief
 - `agent/placeholder_media.py` — Embedded real 2s placeholder MP4 so the placeholder backend produces probe-passing media.
 - `agent/tools_manifest.json` — Declarative tool manifest aligned with `mcp_server.py`.
 - `contracts/episode.schema.json` — JSON Schema for validating episode specs before rendering.
-- `tests/test_mcp_server.py` — Unit tests covering protocol handling, schema validation, guard gates, render cache/overwrite/timeout archival, and publish approval gates.
+- `tests/` — **148 automated tests across 15 test suites** (`test_mcp_server.py` + `test_rsi_round1.py`–`test_rsi_round14.py`) covering JSON-RPC 2.0 protocol handling, schema validation, secret/PII/content guards, render cache/overwrite/timeout/probe, HMAC single-use approval gates, and cross-platform CI (Ubuntu & Windows, Python 3.10 & 3.12).
 - `docs/MIGRATION_FROM_FACTORY.md` — Mapping guide from `zh-coding-tutorial-factory` into this repo.
 
 ## Quick Start
@@ -47,10 +51,10 @@ CLI dry-run:
 python agent/orchestrator_skeleton.py --topic "Vectorized NumPy rolling returns" --dry-run
 ```
 
-Run unit tests:
+Run all **148 automated tests** (15 test suites):
 
 ```bash
-pytest -v
+python -m pytest -v
 ```
 
 Stdio MCP Server (JSON-RPC 2.0, newline-delimited):

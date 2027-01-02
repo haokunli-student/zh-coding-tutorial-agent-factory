@@ -448,8 +448,9 @@ def append_publish_audit(audit_log_path: Path, record: dict[str, Any]) -> None:
     flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(audit_log_path), flags, 0o600)
     try:
-        with contextlib.suppress(OSError):
-            os.fchmod(fd, 0o600)  # tighten pre-existing loose perms
+        if hasattr(os, "fchmod"):
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)  # tighten pre-existing loose perms
         data = line.encode("utf-8")
         while data:  # complete the line even on partial writes
             written = os.write(fd, data)

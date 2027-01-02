@@ -79,9 +79,17 @@ def test_lone_surrogate_extra_field_blocked_not_crash(tmp_path):
 
 def test_audit_readback_deep_nesting(tmp_path):
     audit = tmp_path / "deep.jsonl"
-    audit.write_text('{"episode_id":"ep1","x":' + "[" * 3000 + "]" * 3000 + "}\n")
+    # Depth 200 exceeds _redact_record's depth cap (50) while staying within
+    # json.loads's recursion limit on Python 3.10+, verifying safe truncation.
+    audit.write_text(
+        '{"episode_id":"ep1","x":' + "[" * 200 + "]" * 200 + "}\n"
+        '{"episode_id":"ep1","x":' + "[" * 3000 + "]" * 3000 + "}\n"
+        '{"episode_id":"ep2","status":"dry_run_passed"}\n',
+        encoding="utf-8",
+    )
     records = publish_gate.read_publish_audit(audit)
-    assert len(records) == 1
+    assert any(r.get("episode_id") == "ep1" and "<too deep>" in json.dumps(r) for r in records)
+    assert any(r.get("episode_id") == "ep2" for r in records)
 
 
 def test_corrupt_latest_pointer_treated_absent(tmp_path):

@@ -288,9 +288,13 @@ def test_hardlinked_cached_video_not_served(tmp_path: Path) -> None:
 def test_fake_render_output_fails_media_probe(tmp_path: Path) -> None:
     factory, cfg = _factory(tmp_path)
     (factory / "node_modules" / ".bin").mkdir(parents=True)
-    stub = factory / "node_modules" / ".bin" / "remotion"
-    stub.write_text("#!/bin/sh\nprintf 'x' > \"$4\"\n", encoding="utf-8")
-    stub.chmod(0o755)
+    if os.name == "nt":
+        stub = factory / "node_modules" / ".bin" / "remotion.cmd"
+        stub.write_text('@echo off\r\necho x > "%~4"\r\n', encoding="utf-8")
+    else:
+        stub = factory / "node_modules" / ".bin" / "remotion"
+        stub.write_text("#!/bin/sh\nprintf 'x' > \"$4\"\n", encoding="utf-8")
+        stub.chmod(0o755)
     req = render_runner.RenderRequest(
         episode_id="ep-x", episode_config_path=cfg, factory_root=factory,
         output_root=tmp_path / "out", backend="remotion")
